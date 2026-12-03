@@ -1,6 +1,6 @@
 [package]
 name = "protopdf"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Minimal PDF reader with page editing and printing"
 rust-version = "1.95"
