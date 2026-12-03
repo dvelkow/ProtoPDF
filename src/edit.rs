@@ -842,7 +842,6 @@ pub(crate) fn embed_font(doc: &mut Document, text: &str) -> Res<EmbeddedFont> {
 mod tests {
     use super::*;
     use crate::render::{interpreter_settings, open_pdf, page_text};
-    use std::sync::Arc;
 
     fn sample() -> Vec<u8> {
         let path = std::env::var("PROTOPDF_SAMPLE").expect("set PROTOPDF_SAMPLE to a multi-page PDF");
@@ -851,7 +850,7 @@ mod tests {
 
     /// Page sizes and page text, read back with the viewer's own parser.
     fn read(bytes: &[u8]) -> Vec<((f32, f32), String)> {
-        let pdf = open_pdf(Arc::new(bytes.to_vec()), "").ok().expect("readable PDF");
+        let pdf = open_pdf(&crate::pdf_bytes::PdfBytes::from_vec(bytes.to_vec()), "").ok().expect("readable PDF");
         let settings = interpreter_settings();
         pdf.pages()
             .iter()

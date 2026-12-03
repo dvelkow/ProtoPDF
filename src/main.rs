@@ -4,6 +4,7 @@ mod app;
 mod edit;
 mod fonts;
 mod info;
+mod pdf_bytes;
 #[cfg_attr(windows, path = "print_windows.rs")]
 #[cfg_attr(not(windows), path = "print_linux.rs")]
 mod print;
@@ -167,6 +168,30 @@ fn main() {
         .and_then(|s| s.split_once('x'))
         .and_then(|(w, h)| Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?]))
         .unwrap_or([1280.0, 860.0]);
+    let initial_page = args
+        .iter()
+        .position(|a| a == "--page")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|p| p.parse::<usize>().ok())
+        .map(|p| p.saturating_sub(1))
+        .unwrap_or(0);
+
+    // Start reading, parsing and speculatively rendering the first page BEFORE
+    // window / OpenGL creation so I/O + PDF parsing overlap with GPU startup.
+    let mut settings = settings::Settings::load();
+    if let Some(t) = args.iter().position(|a| a == "--theme").and_then(|i| args.get(i + 1)) {
+        settings.light = t == "light";
+        settings.persist = false;
+    }
+    let preopen = file.as_ref().map(|path| {
+        let side_w = if size[0] >= 720.0 { settings.sidebar_w } else { 0.0 };
+        let panel_w = if args.iter().any(|a| a == "--panel") { 300.0 } else { 0.0 };
+        let view_w = (size[0] - side_w - panel_w).max(200.0);
+        let thumb_px = Some(if settings.thumb_compact { 240 } else { 360 });
+        let spec = render::Speculative { page: initial_page, view_w, ppp: 1.0, thumb_px };
+        (path.clone(), render::Pool::open_path(path.clone(), None, Some(spec)))
+    });
+
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("ProtoPDF")
         .with_app_id("ProtoPDF")
@@ -176,11 +201,18 @@ fn main() {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        system_font_fallback: false,
+        ..Default::default()
+    };
     let _ = eframe::run_native(
         "ProtoPDF",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, file, shot)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, preopen, shot, settings)))),
     );
 }
 
@@ -189,8 +221,8 @@ fn cli_render(args: &[String]) -> Result<(), String> {
     let [input, page, output, rest @ ..] = args else { return Err("usage".into()) };
     let page: usize = page.parse().map_err(|_| "page")?;
     let width: f32 = rest.first().and_then(|w| w.parse().ok()).unwrap_or(1000.0);
-    let bytes = std::sync::Arc::new(std::fs::read(input).map_err(|e| e.to_string())?);
-    let pdf = render::open_pdf(bytes, "").map_err(|_| "open")?;
+    let bytes = pdf_bytes::PdfBytes::open_file(std::path::Path::new(input)).map_err(|e| e.to_string())?;
+    let pdf = render::open_pdf(&bytes, "").map_err(|_| "open")?;
     let page = pdf.pages().get(page.saturating_sub(1)).ok_or("page")?;
     let scale = width / page.render_dimensions().0.max(1.0);
     let pix = hayro::render(

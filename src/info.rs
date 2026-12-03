@@ -1,9 +1,15 @@
 //! Things on the pages that are not part of the picture: links, the contents
-//! tree, comments and form fields. Read once per document version, off the UI thread.
+//! tree, comments, form fields and whether digital signatures exist. Read once
+//! per document version directly from the already-opened zero-parse `hayro`
+//! PDF, so even 100+ MB catalogs take milliseconds and zero extra RAM.
 
-use crate::edit::{self, user_to_view};
+use crate::edit::user_to_view;
 use crate::sign::decode_text;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Number, ObjRef, Object, ObjectIdentifier};
+use hayro::hayro_syntax::page::Rotation;
+use hayro::hayro_syntax::xref::XRef;
+use hayro::hayro_syntax::Pdf;
+use lopdf::{Dictionary as LoDict, Document as LoDoc, ObjectId};
 use std::collections::{HashMap, HashSet};
 
 pub enum Target {
@@ -82,184 +88,328 @@ impl DocInfo {
     }
 }
 
-struct Ctx<'a> {
-    doc: &'a Document,
-    index: HashMap<ObjectId, usize>,
-    boxes: Vec<([f32; 4], i64)>,
-    named: HashMap<Vec<u8>, Object>,
+fn to_object_id(r: ObjRef) -> ObjectId {
+    (r.obj_number, r.gen_number.max(0) as u16)
 }
 
-fn deref<'a>(doc: &'a Document, o: &'a Object) -> &'a Object {
-    doc.dereference(o).map(|(_, o)| o).unwrap_or(o)
+fn resolve_ref<'a>(xref: &'a XRef, item: &MaybeRef<Object<'a>>) -> Option<Object<'a>> {
+    match item {
+        MaybeRef::NotRef(o) => Some(o.clone()),
+        MaybeRef::Ref(r) => xref.get::<Object<'a>>((*r).into()),
+    }
 }
 
-fn dict_of<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Dictionary> {
-    deref(doc, o).as_dict().ok()
+fn resolve<'a>(xref: &'a XRef, item: MaybeRef<Object<'a>>) -> Option<Object<'a>> {
+    match item {
+        MaybeRef::NotRef(o) => Some(o),
+        MaybeRef::Ref(r) => xref.get::<Object<'a>>(r.into()),
+    }
 }
 
-fn text_of(doc: &Document, o: &Object) -> String {
-    match deref(doc, o) {
-        Object::String(bytes, _) => decode_text(bytes),
-        Object::Name(n) => String::from_utf8_lossy(n).to_string(),
+fn text_of_obj(o: &Object<'_>) -> String {
+    match o {
+        Object::String(s) => decode_text(s.as_bytes()),
+        Object::Name(n) => n.as_str().to_string(),
         _ => String::new(),
     }
 }
 
-fn nums(doc: &Document, o: &Object) -> Vec<f32> {
-    match deref(doc, o) {
-        Object::Array(a) => a.iter().filter_map(|v| edit::num(deref(doc, v))).collect(),
-        _ => Vec::new(),
-    }
+fn dict_text(d: &Dict<'_>, key: &[u8]) -> String {
+    d.get::<Object<'_>>(key).map(|o| text_of_obj(&o)).unwrap_or_default()
+}
+
+fn nums_of_array(a: &Array<'_>) -> Vec<f32> {
+    a.iter::<Number>().map(|n| n.as_f32()).collect()
 }
 
 /// A value from this dictionary or, failing that, from its /Parent chain.
-fn inherit<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
-    let mut cur = dict;
+fn inherit<'a>(dict: &Dict<'a>, key: &[u8]) -> Option<Object<'a>> {
+    let mut cur = dict.clone();
     for _ in 0..32 {
-        if let Ok(v) = cur.get(key) {
+        if let Some(v) = cur.get::<Object<'a>>(key) {
             return Some(v);
         }
-        cur = dict_of(doc, cur.get(b"Parent").ok()?)?;
+        cur = cur.get::<Dict<'a>>(b"Parent")?;
     }
     None
 }
 
-pub fn extract(bytes: &[u8], password: &str) -> Option<DocInfo> {
-    let doc = edit::load(bytes, password).ok()?;
-    let page_ids: Vec<ObjectId> = doc.page_iter().collect();
-    let cx = Ctx {
-        index: page_ids.iter().enumerate().map(|(i, id)| (*id, i)).collect(),
-        boxes: page_ids.iter().map(|id| edit::page_box(&doc, *id).unwrap_or(([0.0, 0.0, 595.0, 842.0], 0))).collect(),
-        named: named_dests(&doc),
-        doc: &doc,
-    };
-    let form_defaults = doc.catalog().ok().and_then(|c| c.get(b"AcroForm").ok()).and_then(|o| dict_of(&doc, o));
+struct Ctx<'a> {
+    xref: &'a XRef,
+    catalog: Option<Dict<'a>>,
+    index: HashMap<ObjectIdentifier, usize>,
+    boxes: Vec<([f32; 4], i64)>,
+    named: Option<HashMap<Vec<u8>, Object<'a>>>,
+}
 
-    let mut info = DocInfo::default();
-    for (i, pid) in page_ids.iter().enumerate() {
-        let mut page = PageInfo::default();
-        let annots = doc.get_dictionary(*pid).ok().and_then(|d| d.get(b"Annots").ok()).map(|o| deref(&doc, o));
-        if let Some(Object::Array(list)) = annots {
-            for entry in list {
-                let id = entry.as_reference().ok();
-                let Some(a) = dict_of(&doc, entry) else { continue };
+impl<'a> Ctx<'a> {
+    fn named_dest(&mut self, name: &[u8]) -> Option<Object<'a>> {
+        if self.named.is_none() {
+            self.named = Some(named_dests(self.xref, self.catalog.as_ref()));
+        }
+        self.named.as_ref()?.get(name).cloned()
+    }
+}
+
+/// Convenience wrapper for tests: open bytes with `hayro` and extract `DocInfo`.
+#[cfg(test)]
+pub fn extract(bytes: &[u8], password: &str) -> Option<DocInfo> {
+    let pdf = Pdf::new_with_password(bytes.to_vec(), password).ok()?;
+    Some(extract_from_pdf(&pdf).0)
+}
+
+/// Extract document metadata (links, outlines, notes, form widgets) and check
+/// whether any digital signature fields exist, directly from the already-opened
+/// zero-parse `hayro` PDF.
+pub fn extract_from_pdf(pdf: &Pdf) -> (DocInfo, bool) {
+    let xref = pdf.xref();
+    let catalog = xref.get::<Dict<'_>>(xref.root_id());
+    let pages = pdf.pages();
+
+    let mut index = HashMap::with_capacity(pages.len());
+    let mut boxes = Vec::with_capacity(pages.len());
+    for (i, page) in pages.iter().enumerate() {
+        if let Some(id) = page.raw().obj_id() {
+            index.insert(id, i);
+        }
+        let r = page.intersected_crop_box();
+        let bbox = [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
+        let rot = match page.rotation() {
+            Rotation::None => 0,
+            Rotation::Horizontal => 90,
+            Rotation::Flipped => 180,
+            Rotation::FlippedHorizontal => 270,
+        };
+        boxes.push((bbox, rot));
+    }
+
+    let form_defaults = catalog.as_ref().and_then(|c| c.get::<Dict<'_>>(b"AcroForm"));
+    let mut has_signatures = form_defaults.as_ref().is_some_and(|af| acroform_has_sig(xref, af));
+
+    let mut cx = Ctx { xref, catalog: catalog.clone(), index, boxes, named: None };
+    let mut info = DocInfo { pages: Vec::with_capacity(pages.len()), outline: Vec::new() };
+
+    for (i, page) in pages.iter().enumerate() {
+        let mut pi = PageInfo::default();
+        if let Some(list) = page.raw().get::<Array<'_>>(b"Annots") {
+            let (bbox, rot) = cx.boxes[i];
+            for entry in list.raw_iter() {
+                let id_ref = entry.as_obj_ref();
+                let Some(Object::Dict(a)) = resolve(xref, entry) else { continue };
                 // Hidden annotations are not shown and not acted on.
-                if a.get(b"F").ok().and_then(|f| f.as_i64().ok()).is_some_and(|f| f & 2 != 0) {
+                if a.get::<i64>(b"F").is_some_and(|f| f & 2 != 0) {
+                    // Still detect invisible digital signature widgets.
+                    if !has_signatures && is_sig_widget(&a) {
+                        has_signatures = true;
+                    }
                     continue;
                 }
-                let r = a.get(b"Rect").map(|o| nums(&doc, o)).unwrap_or_default();
+                let Some(rect_arr) = a.get::<Array<'_>>(b"Rect") else {
+                    if !has_signatures && is_sig_widget(&a) {
+                        has_signatures = true;
+                    }
+                    continue;
+                };
+                let r = nums_of_array(&rect_arr);
                 if r.len() != 4 {
                     continue;
                 }
-                let (bbox, rot) = cx.boxes[i];
                 let (ax, ay) = user_to_view(bbox, rot, r[0], r[1]);
                 let (bx, by) = user_to_view(bbox, rot, r[2], r[3]);
                 let rect = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];
-                let subtype = a.get(b"Subtype").and_then(Object::as_name).unwrap_or(b"");
-                match subtype {
-                    b"Link" => {
-                        if let Some(target) = link_target(&cx, a) {
-                            page.links.push(Link { rect, target });
+                let subtype = a.get::<Name<'_>>(b"Subtype");
+                let st = subtype.as_ref().map(|n| n.as_str()).unwrap_or("");
+                match st {
+                    "Link" => {
+                        if let Some(target) = link_target(&mut cx, &a) {
+                            pi.links.push(Link { rect, target });
                         }
                     }
-                    b"Widget" => {
-                        if let Some(id) = id {
-                            if let Some(w) = widget(&doc, id, a, rect, form_defaults) {
-                                page.widgets.push(w);
+                    "Widget" => {
+                        if !has_signatures && is_sig_widget(&a) {
+                            has_signatures = true;
+                        }
+                        if let Some(obj_ref) = id_ref {
+                            if let Some(w) = widget(to_object_id(obj_ref), &a, rect, form_defaults.as_ref()) {
+                                pi.widgets.push(w);
                             }
                         }
                     }
-                    b"Popup" => {}
+                    "Popup" => {}
                     _ => {
-                        let text = a.get(b"Contents").map(|o| text_of(&doc, o)).unwrap_or_default();
-                        let highlight = subtype == b"Highlight";
-                        if let Some(id) = id {
-                            if highlight || subtype == b"Text" || !text.trim().is_empty() {
-                                let author = a.get(b"T").map(|o| text_of(&doc, o)).unwrap_or_default();
-                                page.notes.push(Note { id, rect, highlight, text, author });
+                        let text = dict_text(&a, b"Contents");
+                        let highlight = st == "Highlight";
+                        if let Some(obj_ref) = id_ref {
+                            if highlight || st == "Text" || !text.trim().is_empty() {
+                                let author = dict_text(&a, b"T");
+                                pi.notes.push(Note { id: to_object_id(obj_ref), rect, highlight, text, author });
                             }
                         }
                     }
                 }
             }
         }
-        info.pages.push(page);
+        info.pages.push(pi);
     }
 
-    if let Some(first) = doc.catalog().ok().and_then(|c| c.get(b"Outlines").ok()).and_then(|o| dict_of(&doc, o)).and_then(|o| o.get(b"First").ok()) {
-        let mut seen = HashSet::new();
-        outline(&cx, first, 0, &mut seen, &mut info.outline);
+    if let Some(outlines) = catalog.as_ref().and_then(|c| c.get::<Dict<'_>>(b"Outlines")) {
+        if let Some(first) = outlines.get_raw::<Object<'_>>(b"First") {
+            let mut seen = HashSet::new();
+            outline(&mut cx, first, 0, &mut seen, &mut info.outline);
+        }
     }
-    Some(info)
+
+    (info, has_signatures)
 }
 
-fn outline(cx: &Ctx, first: &Object, level: usize, seen: &mut HashSet<ObjectId>, out: &mut Vec<OutlineItem>) {
+fn is_sig_widget(d: &Dict<'_>) -> bool {
+    if let Some(Object::Name(ft)) = inherit(d, b"FT") {
+        if ft.as_str() == "Sig" {
+            return true;
+        }
+    }
+    false
+}
+
+fn acroform_has_sig(xref: &XRef, af: &Dict<'_>) -> bool {
+    if af.get::<i64>(b"SigFlags").is_some_and(|f| f & 1 != 0) {
+        return true;
+    }
+    if let Some(fields) = af.get::<Array<'_>>(b"Fields") {
+        let mut seen = HashSet::new();
+        if fields_have_sig(xref, &fields, 0, &mut seen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fields_have_sig(xref: &XRef, list: &Array<'_>, depth: usize, seen: &mut HashSet<ObjectIdentifier>) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    for entry in list.raw_iter() {
+        if let Some(r) = entry.as_obj_ref() {
+            if !seen.insert(r.into()) {
+                continue;
+            }
+        }
+        let Some(Object::Dict(d)) = resolve(xref, entry) else { continue };
+        if d.get::<Name<'_>>(b"FT").is_some_and(|n| n.as_str() == "Sig") {
+            return true;
+        }
+        if let Some(v) = d.get::<Dict<'_>>(b"V") {
+            if v.contains_key(b"ByteRange") || v.get::<Name<'_>>(b"Type").is_some_and(|n| n.as_str() == "Sig") {
+                return true;
+            }
+        }
+        if let Some(kids) = d.get::<Array<'_>>(b"Kids") {
+            if fields_have_sig(xref, &kids, depth + 1, seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn outline<'a>(
+    cx: &mut Ctx<'a>,
+    first: MaybeRef<Object<'a>>,
+    level: usize,
+    seen: &mut HashSet<ObjectIdentifier>,
+    out: &mut Vec<OutlineItem>,
+) {
     let mut next = Some(first);
     while let Some(o) = next {
         if level > 24 || out.len() > 20_000 {
             return;
         }
-        if let Ok(id) = o.as_reference() {
-            if !seen.insert(id) {
+        if let Some(r) = o.as_obj_ref() {
+            if !seen.insert(r.into()) {
                 return;
             }
         }
-        let Some(item) = dict_of(cx.doc, o) else { return };
-        let title = item.get(b"Title").map(|t| text_of(cx.doc, t)).unwrap_or_default();
+        let Some(Object::Dict(item)) = resolve(cx.xref, o) else { return };
+        let title = dict_text(&item, b"Title");
         let dest = item
-            .get(b"Dest")
-            .ok()
+            .get::<Object<'a>>(b"Dest")
             .and_then(|d| resolve_dest(cx, d, 0))
-            .or_else(|| item.get(b"A").ok().and_then(|a| dict_of(cx.doc, a)).and_then(|a| a.get(b"D").ok()).and_then(|d| resolve_dest(cx, d, 0)));
+            .or_else(|| {
+                item.get::<Dict<'a>>(b"A")
+                    .and_then(|a| a.get::<Object<'a>>(b"D"))
+                    .and_then(|d| resolve_dest(cx, d, 0))
+            });
         out.push(OutlineItem {
             title: title.replace(['\r', '\n'], " ").trim().to_string(),
             level,
             page: dest.map(|d| d.0),
             y: dest.map_or(0.0, |d| d.1),
         });
-        if let Ok(child) = item.get(b"First") {
+        if let Some(child) = item.get_raw::<Object<'a>>(b"First") {
             outline(cx, child, level + 1, seen, out);
         }
-        next = item.get(b"Next").ok();
+        next = item.get_raw::<Object<'a>>(b"Next");
     }
 }
 
-fn link_target(cx: &Ctx, a: &Dictionary) -> Option<Target> {
-    if let Ok(dest) = a.get(b"Dest") {
+fn link_target<'a>(cx: &mut Ctx<'a>, a: &Dict<'a>) -> Option<Target> {
+    if let Some(dest) = a.get::<Object<'a>>(b"Dest") {
         return resolve_dest(cx, dest, 0).map(|(p, y)| Target::Page(p, y));
     }
-    let action = dict_of(cx.doc, a.get(b"A").ok()?)?;
-    match action.get(b"S").and_then(Object::as_name).ok()? {
-        b"URI" => {
-            let url = text_of(cx.doc, action.get(b"URI").ok()?);
+    let action = a.get::<Dict<'a>>(b"A")?;
+    let s = action.get::<Name<'a>>(b"S")?;
+    match s.as_str() {
+        "URI" => {
+            let url = dict_text(&action, b"URI");
             (!url.trim().is_empty()).then(|| Target::Url(url.trim().to_string()))
         }
-        b"GoTo" => resolve_dest(cx, action.get(b"D").ok()?, 0).map(|(p, y)| Target::Page(p, y)),
+        "GoTo" => resolve_dest(cx, action.get::<Object<'a>>(b"D")?, 0).map(|(p, y)| Target::Page(p, y)),
         _ => None,
     }
 }
 
 /// Turn a destination (an array, or the name of one) into a page and a height on it.
-fn resolve_dest(cx: &Ctx, dest: &Object, depth: usize) -> Option<(usize, f32)> {
+fn resolve_dest<'a>(cx: &mut Ctx<'a>, dest: Object<'a>, depth: usize) -> Option<(usize, f32)> {
     if depth > 4 {
         return None;
     }
-    match deref(cx.doc, dest) {
-        Object::String(name, _) | Object::Name(name) => resolve_dest(cx, cx.named.get(name)?, depth + 1),
-        Object::Dictionary(d) => resolve_dest(cx, d.get(b"D").ok()?, depth + 1),
+    match dest {
+        Object::String(name) => {
+            let target = cx.named_dest(name.as_bytes())?;
+            resolve_dest(cx, target, depth + 1)
+        }
+        Object::Name(name) => {
+            let target = cx.named_dest(name.as_str().as_bytes())?;
+            resolve_dest(cx, target, depth + 1)
+        }
+        Object::Dict(d) => resolve_dest(cx, d.get::<Object<'a>>(b"D")?, depth + 1),
         Object::Array(a) => {
-            let page = match a.first()? {
-                Object::Reference(id) => *cx.index.get(id)?,
-                Object::Integer(n) => (*n).max(0) as usize,
+            let items: Vec<MaybeRef<Object<'a>>> = a.raw_iter().collect();
+            let first = items.first()?;
+            let page = match first {
+                MaybeRef::Ref(r) => *cx.index.get(&(*r).into())?,
+                MaybeRef::NotRef(Object::Number(n)) => n.as_i64().max(0) as usize,
                 _ => return None,
             };
             let (bbox, rot) = *cx.boxes.get(page)?;
-            let kind = a.get(1).and_then(|k| k.as_name().ok()).unwrap_or(b"Fit");
-            let value = |i: usize| a.get(i).and_then(|v| edit::num(deref(cx.doc, v)));
-            let (left, top) = match kind {
-                b"XYZ" => (value(2), value(3)),
-                b"FitH" | b"FitBH" => (None, value(2)),
-                b"FitR" => (value(2), value(5)),
+            let kind = items
+                .get(1)
+                .and_then(|o| resolve_ref(cx.xref, o))
+                .and_then(|o| match o {
+                    Object::Name(n) => Some(n.as_str().to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "Fit".to_string());
+            let value = |i: usize| {
+                items.get(i).and_then(|o| resolve_ref(cx.xref, o)).and_then(|o| match o {
+                    Object::Number(n) => Some(n.as_f32()),
+                    _ => None,
+                })
+            };
+            let (left, top) = match kind.as_str() {
+                "XYZ" => (value(2), value(3)),
+                "FitH" | "FitBH" => (None, value(2)),
+                "FitR" => (value(2), value(5)),
                 _ => (None, None),
             };
             let y = match top {
@@ -272,125 +422,177 @@ fn resolve_dest(cx: &Ctx, dest: &Object, depth: usize) -> Option<(usize, f32)> {
     }
 }
 
-fn named_dests(doc: &Document) -> HashMap<Vec<u8>, Object> {
+fn named_dests<'a>(xref: &'a XRef, catalog: Option<&Dict<'a>>) -> HashMap<Vec<u8>, Object<'a>> {
     let mut out = HashMap::new();
-    let Ok(catalog) = doc.catalog() else { return out };
-    if let Some(d) = catalog.get(b"Dests").ok().and_then(|o| dict_of(doc, o)) {
-        for (k, v) in d.iter() {
-            out.insert(k.clone(), v.clone());
+    let Some(cat) = catalog else { return out };
+    if let Some(d) = cat.get::<Dict<'a>>(b"Dests") {
+        for (k, v) in d.entries() {
+            if let Some(val) = resolve(xref, v) {
+                out.insert(k.as_str().as_bytes().to_vec(), val);
+            }
         }
     }
-    if let Some(tree) = catalog.get(b"Names").ok().and_then(|o| dict_of(doc, o)).and_then(|n| n.get(b"Dests").ok()) {
-        let mut seen = HashSet::new();
-        name_tree(doc, tree, 0, &mut seen, &mut out);
+    if let Some(names) = cat.get::<Dict<'a>>(b"Names") {
+        if let Some(tree) = names.get_raw::<Object<'a>>(b"Dests") {
+            let mut seen = HashSet::new();
+            name_tree(xref, tree, 0, &mut seen, &mut out);
+        }
     }
     out
 }
 
-fn name_tree(doc: &Document, node: &Object, depth: usize, seen: &mut HashSet<ObjectId>, out: &mut HashMap<Vec<u8>, Object>) {
+fn name_tree<'a>(
+    xref: &'a XRef,
+    node: MaybeRef<Object<'a>>,
+    depth: usize,
+    seen: &mut HashSet<ObjectIdentifier>,
+    out: &mut HashMap<Vec<u8>, Object<'a>>,
+) {
     if depth > 32 {
         return;
     }
-    if let Ok(id) = node.as_reference() {
-        if !seen.insert(id) {
+    if let Some(r) = node.as_obj_ref() {
+        if !seen.insert(r.into()) {
             return;
         }
     }
-    let Some(d) = dict_of(doc, node) else { return };
-    if let Some(Object::Array(names)) = d.get(b"Names").ok().map(|o| deref(doc, o)) {
-        for pair in names.chunks(2) {
-            if let [key, value] = pair {
-                if let Object::String(k, _) = deref(doc, key) {
-                    out.insert(k.clone(), value.clone());
-                }
+    let Some(Object::Dict(d)) = resolve(xref, node) else { return };
+    if let Some(names) = d.get::<Array<'a>>(b"Names") {
+        let mut iter = names.raw_iter();
+        while let (Some(key), Some(val)) = (iter.next(), iter.next()) {
+            if let (Some(Object::String(k)), Some(v)) = (resolve(xref, key), resolve(xref, val)) {
+                out.insert(k.as_bytes().to_vec(), v);
             }
         }
     }
-    if let Some(Object::Array(kids)) = d.get(b"Kids").ok().map(|o| deref(doc, o)) {
-        for kid in kids {
-            name_tree(doc, kid, depth + 1, seen, out);
+    if let Some(kids) = d.get::<Array<'a>>(b"Kids") {
+        for kid in kids.raw_iter() {
+            name_tree(xref, kid, depth + 1, seen, out);
         }
     }
 }
 
-/// The name of a checkbox or radio button's "on" appearance.
-pub(crate) fn on_state(doc: &Document, widget: &Dictionary) -> Option<String> {
-    let ap = dict_of(doc, widget.get(b"AP").ok()?)?;
-    let normal = dict_of(doc, ap.get(b"N").ok()?)?;
-    normal.iter().map(|(k, _)| k).find(|k| k.as_slice() != b"Off").map(|k| String::from_utf8_lossy(k).to_string())
+fn hayro_on_state(widget: &Dict<'_>) -> Option<String> {
+    let ap = widget.get::<Dict<'_>>(b"AP")?;
+    let normal = ap.get::<Dict<'_>>(b"N")?;
+    let found = normal
+        .keys()
+        .find(|k| k.as_str() != "Off")
+        .map(|k| k.as_str().to_string());
+    found
 }
 
-fn widget(doc: &Document, id: ObjectId, w: &Dictionary, rect: [f32; 4], defaults: Option<&Dictionary>) -> Option<Widget> {
-    let kind = inherit(doc, w, b"FT")?.as_name().ok()?;
-    let flags = inherit(doc, w, b"Ff").and_then(|f| deref(doc, f).as_i64().ok()).unwrap_or(0);
+fn widget(id: ObjectId, w: &Dict<'_>, rect: [f32; 4], defaults: Option<&Dict<'_>>) -> Option<Widget> {
+    let kind_name = match inherit(w, b"FT")? {
+        Object::Name(n) => n.as_str().to_string(),
+        _ => return None,
+    };
+    let flags = match inherit(w, b"Ff") {
+        Some(Object::Number(n)) => n.as_i64(),
+        _ => 0,
+    };
     if flags & 1 != 0 {
         return None; // read-only
     }
     // The field is the nearest dictionary with a name; a widget without one belongs to its parent.
     let mut field = id;
-    let mut cur = w;
+    let mut cur = w.clone();
     let mut names = Vec::new();
     for _ in 0..32 {
-        if let Ok(t) = cur.get(b"T") {
-            names.push(text_of(doc, t));
+        if cur.contains_key(b"T") {
+            names.push(dict_text(&cur, b"T"));
         }
-        let Ok(parent) = cur.get(b"Parent") else { break };
-        if !cur.has(b"T") {
-            if let Ok(pid) = parent.as_reference() {
-                field = pid;
-            }
+        let Some(parent_ref) = cur.get_ref(b"Parent") else { break };
+        if !cur.contains_key(b"T") {
+            field = to_object_id(parent_ref);
         }
-        let Some(p) = dict_of(doc, parent) else { break };
+        let Some(p) = cur.get::<Dict<'_>>(b"Parent") else { break };
         cur = p;
     }
     names.reverse();
-    let value = inherit(doc, w, b"V");
-    let value_text = |v: Option<&Object>| match v.map(|v| deref(doc, v)) {
-        Some(Object::Array(a)) => a.first().map(|f| text_of(doc, f)).unwrap_or_default(),
-        Some(o) => text_of(doc, o),
+    let value = inherit(w, b"V");
+    let value_text = |v: Option<&Object<'_>>| match v {
+        Some(Object::Array(a)) => a.iter::<Object<'_>>().next().map(|f| text_of_obj(&f)).unwrap_or_default(),
+        Some(o) => text_of_obj(o),
         None => String::new(),
     };
 
-    let kind = match kind {
-        b"Tx" => {
+    let kind = match kind_name.as_str() {
+        "Tx" => {
             if flags & (1 << 13) != 0 {
                 return None; // password field
             }
-            let da = inherit(doc, w, b"DA").or_else(|| defaults.and_then(|d| d.get(b"DA").ok())).map(|o| text_of(doc, o)).unwrap_or_default();
+            let da = inherit(w, b"DA")
+                .or_else(|| defaults.and_then(|d| d.get::<Object<'_>>(b"DA")))
+                .map(|o| text_of_obj(&o))
+                .unwrap_or_default();
+            let max_len = match inherit(w, b"MaxLen") {
+                Some(Object::Number(n)) => {
+                    let m = n.as_i64();
+                    (m > 0).then_some(m as usize)
+                }
+                _ => None,
+            };
             WidgetKind::Text {
-                value: value_text(value),
+                value: value_text(value.as_ref()),
                 multiline: flags & (1 << 12) != 0,
-                max_len: inherit(doc, w, b"MaxLen").and_then(|m| deref(doc, m).as_i64().ok()).filter(|m| *m > 0).map(|m| m as usize),
+                max_len,
                 size: da_size(&da),
             }
         }
-        b"Btn" => {
+        "Btn" => {
             if flags & (1 << 16) != 0 {
                 return None; // push button
             }
-            let on = on_state(doc, w)?;
-            let state = w.get(b"AS").ok().map(|s| text_of(doc, s)).unwrap_or_else(|| value_text(value));
+            let on = hayro_on_state(w)?;
+            let state = if w.contains_key(b"AS") {
+                dict_text(w, b"AS")
+            } else {
+                value_text(value.as_ref())
+            };
             let checked = state == on;
-            if flags & (1 << 15) != 0 { WidgetKind::Radio { on, checked } } else { WidgetKind::Check { on, checked } }
+            if flags & (1 << 15) != 0 {
+                WidgetKind::Radio { on, checked }
+            } else {
+                WidgetKind::Check { on, checked }
+            }
         }
-        b"Ch" => {
+        "Ch" => {
             let mut options = Vec::new();
-            if let Some(Object::Array(list)) = inherit(doc, w, b"Opt").map(|o| deref(doc, o)) {
-                for o in list {
-                    match deref(doc, o) {
-                        Object::Array(pair) if pair.len() >= 2 => options.push((text_of(doc, &pair[0]), text_of(doc, &pair[1]))),
+            if let Some(Object::Array(list)) = inherit(w, b"Opt") {
+                for o in list.iter::<Object<'_>>() {
+                    match o {
+                        Object::Array(pair) => {
+                            let items: Vec<Object<'_>> = pair.iter::<Object<'_>>().take(2).collect();
+                            if items.len() >= 2 {
+                                options.push((text_of_obj(&items[0]), text_of_obj(&items[1])));
+                            } else if let Some(first) = items.first() {
+                                let t = text_of_obj(first);
+                                options.push((t.clone(), t));
+                            }
+                        }
                         other => {
-                            let t = text_of(doc, other);
+                            let t = text_of_obj(&other);
                             options.push((t.clone(), t));
                         }
                     }
                 }
             }
-            WidgetKind::Choice { value: value_text(value), options }
+            WidgetKind::Choice { value: value_text(value.as_ref()), options }
         }
         _ => return None,
     };
     Some(Widget { id, field, name: names.join("."), rect, kind })
+}
+
+/// The name of a checkbox or radio button's "on" appearance (used by `edit.rs` when saving forms).
+pub(crate) fn on_state(doc: &LoDoc, widget: &LoDict) -> Option<String> {
+    fn deref<'a>(doc: &'a LoDoc, o: &'a lopdf::Object) -> &'a lopdf::Object {
+        doc.dereference(o).map(|(_, o)| o).unwrap_or(o)
+    }
+    let ap = deref(doc, widget.get(b"AP").ok()?).as_dict().ok()?;
+    let normal = deref(doc, ap.get(b"N").ok()?).as_dict().ok()?;
+    normal.iter().map(|(k, _)| k).find(|k| k.as_slice() != b"Off").map(|k| String::from_utf8_lossy(k).to_string())
 }
 
 /// The font size in a default appearance string such as `/Helv 10 Tf 0 g` (0 = automatic).

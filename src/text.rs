@@ -22,9 +22,21 @@ impl TGlyph {
 
 const NO_GLYPH: u32 = u32::MAX;
 
+#[derive(Clone, Copy, Debug)]
+struct LineSpan {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    start: usize,
+    end: usize,
+}
+
 #[derive(Default)]
 pub struct PageText {
     pub glyphs: Vec<TGlyph>,
+    /// Bounding box and glyph slice for each contiguous line, for fast hover / hit testing.
+    lines: Vec<LineSpan>,
     /// The page text, one entry per character, with spaces and line breaks inferred.
     raw: Vec<char>,
     /// Lower-cased copy of `raw`, same length.
@@ -45,11 +57,15 @@ impl PageText {
         let mut owner = Vec::with_capacity(raw.capacity());
         let mut gstart = Vec::with_capacity(glyphs.len());
 
+        let mut lines: Vec<LineSpan> = Vec::new();
         for (i, g) in glyphs.iter().enumerate() {
+            let (gx0, gx1) = (g.x0.min(g.x1), g.x0.max(g.x1));
+            let (gy0, gy1) = (g.y0.min(g.y1), g.y0.max(g.y1));
+            let mut same_line = false;
             if i > 0 {
                 let p = &glyphs[i - 1];
                 let h = p.h().max(g.h()).max(1.0);
-                let same_line = (g.cy() - p.cy()).abs() < 0.6 * h;
+                same_line = (g.cy() - p.cy()).abs() < 0.6 * h;
                 let sep = if !same_line {
                     Some('\n')
                 } else if g.x0 - p.x1 > 0.18 * h || g.x0 < p.x0 - h {
@@ -66,6 +82,17 @@ impl PageText {
                     }
                 }
             }
+            if same_line {
+                if let Some(line) = lines.last_mut() {
+                    line.x0 = line.x0.min(gx0);
+                    line.y0 = line.y0.min(gy0);
+                    line.x1 = line.x1.max(gx1);
+                    line.y1 = line.y1.max(gy1);
+                    line.end = i + 1;
+                }
+            } else {
+                lines.push(LineSpan { x0: gx0, y0: gy0, x1: gx1, y1: gy1, start: i, end: i + 1 });
+            }
             gstart.push(raw.len() as u32);
             for c in g.s.chars() {
                 raw.push(c);
@@ -74,7 +101,7 @@ impl PageText {
         }
 
         let lower = raw.iter().map(|c| lower1(*c)).collect();
-        Self { glyphs, raw, lower, owner, gstart }
+        Self { glyphs, lines, raw, lower, owner, gstart }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -138,21 +165,45 @@ impl PageText {
         out
     }
 
-    /// Character index of the glyph closest to the point.
-    pub fn nearest_char(&self, x: f32, y: f32) -> Option<usize> {
-        let mut best: Option<(f32, usize)> = None;
-        for (i, g) in self.glyphs.iter().enumerate() {
-            let (x0, x1) = (g.x0.min(g.x1), g.x0.max(g.x1));
-            let (y0, y1) = (g.y0.min(g.y1), g.y0.max(g.y1));
-            let dx = (x0 - x).max(0.0).max(x - x1);
-            let dy = (y0 - y).max(0.0).max(y - y1);
-            // Vertical distance counts more so a drag stays on its line.
-            let d = dx * dx + 9.0 * dy * dy;
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
+    /// Fast check whether the pointer is over any glyph on the page.
+    pub fn has_glyph_at(&self, x: f32, y: f32, x_pad: f32) -> bool {
+        for line in &self.lines {
+            if y < line.y0 || y > line.y1 || x < line.x0 - x_pad || x > line.x1 + x_pad {
+                continue;
+            }
+            for g in &self.glyphs[line.start..line.end] {
+                if x >= g.x0 - x_pad && x <= g.x1 + x_pad && y >= g.y0 && y <= g.y1 {
+                    return true;
+                }
             }
         }
-        best.map(|(_, i)| self.gstart[i] as usize)
+        false
+    }
+
+    /// Character index of the glyph closest to the point.
+    pub fn nearest_char(&self, x: f32, y: f32) -> Option<usize> {
+        let mut best_d = f32::MAX;
+        let mut best_i: Option<usize> = None;
+        for line in &self.lines {
+            let ldx = (line.x0 - x).max(0.0).max(x - line.x1);
+            let ldy = (line.y0 - y).max(0.0).max(y - line.y1);
+            if ldx * ldx + 9.0 * ldy * ldy >= best_d {
+                continue;
+            }
+            for (offset, g) in self.glyphs[line.start..line.end].iter().enumerate() {
+                let (x0, x1) = (g.x0.min(g.x1), g.x0.max(g.x1));
+                let (y0, y1) = (g.y0.min(g.y1), g.y0.max(g.y1));
+                let dx = (x0 - x).max(0.0).max(x - x1);
+                let dy = (y0 - y).max(0.0).max(y - y1);
+                // Vertical distance counts more so a drag stays on its line.
+                let d = dx * dx + 9.0 * dy * dy;
+                if d < best_d {
+                    best_d = d;
+                    best_i = Some(line.start + offset);
+                }
+            }
+        }
+        best_i.map(|i| self.gstart[i] as usize)
     }
 
     /// End (exclusive) of the glyph that owns character `i`.

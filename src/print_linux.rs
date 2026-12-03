@@ -6,10 +6,10 @@
 //! dialog that picks the printer, the pages and the number of copies is drawn
 //! by ProtoPDF itself, so it works the same on every desktop.
 
+use crate::pdf_bytes::PdfBytes;
 use eframe::egui;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 pub enum Progress {
@@ -196,7 +196,7 @@ fn send(printer: &str, title: &str, pages: Option<(usize, usize)>, copies: u32, 
 /// Send the job on a background thread.
 pub fn start(
     job: PrintJob,
-    bytes: Arc<Vec<u8>>,
+    bytes: PdfBytes,
     password: String,
     title: String,
     tx: Sender<Progress>,
@@ -221,8 +221,8 @@ pub fn start(
 /// the named one. With `output` nothing is printed: the PDF that would go to
 /// the printer is written to that file instead. Used by `ProtoPDF --print`.
 pub fn print_file(path: &std::path::Path, printer: Option<&str>, output: Option<&str>) -> Result<(), String> {
-    let bytes = Arc::new(std::fs::read(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?);
-    let pages = crate::render::open_pdf(bytes.clone(), "").map_err(|_| "Cannot read the PDF.".to_string())?.pages().len();
+    let bytes = PdfBytes::open_file(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let pages = crate::render::open_pdf(&bytes, "").map_err(|_| "Cannot read the PDF.".to_string())?.pages().len();
     if pages == 0 {
         return Err("The PDF has no pages.".into());
     }

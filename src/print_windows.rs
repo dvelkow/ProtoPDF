@@ -5,11 +5,11 @@
 //! away. Pages are rendered to bitmaps and sent to the printer with GDI, so
 //! any installed printer works (including "Microsoft Print to PDF").
 
+use crate::pdf_bytes::PdfBytes;
 use crate::render;
 use eframe::egui::{self, Color32, ColorImage, Mesh, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, pos2, vec2};
 use hayro::RenderCache;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// Longest side of a preview image, in pixels.
-const PREVIEW_PX: f32 = 900.0;
+const PREVIEW_PX: f32 = 1600.0;
 
 pub enum Progress {
     Page(usize, usize),
@@ -280,6 +280,8 @@ pub struct Setup {
     sheet: Sheet,
     /// The sheet shown in the preview, 0-based within the pages to print.
     shown: usize,
+    preview_zoom: f32,
+    preview_pan: egui::Vec2,
     images: HashMap<usize, Image>,
     asked: HashSet<usize>,
     tex: Option<((usize, bool), TextureHandle)>,
@@ -289,7 +291,7 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn new(sizes: Vec<(f32, f32)>, current_page: usize, bytes: Arc<Vec<u8>>, password: String, ctx: &egui::Context) -> Self {
+    pub fn new(sizes: Vec<(f32, f32)>, current_page: usize, bytes: PdfBytes, password: String, ctx: &egui::Context) -> Self {
         let n = sizes.len().max(1);
         let cur = current_page.min(n - 1);
         let (want, want_rx) = channel::<usize>();
@@ -297,7 +299,7 @@ impl Setup {
         let wake = ctx.clone();
         // Preview pages are rendered on their own thread so the dialog never stalls.
         let _ = std::thread::Builder::new().name("print-preview".into()).stack_size(16 * 1024 * 1024).spawn(move || {
-            let Ok(pdf) = render::open_pdf(bytes, &password) else { return };
+            let Ok(pdf) = render::open_pdf(&bytes, &password) else { return };
             let pages = pdf.pages();
             let settings = render::interpreter_settings();
             let cache = RenderCache::new();
@@ -333,6 +335,8 @@ impl Setup {
             sizes,
             sheet: Sheet::a4(),
             shown: 0,
+            preview_zoom: 1.0,
+            preview_pan: egui::Vec2::ZERO,
             images: HashMap::new(),
             asked: HashSet::new(),
             tex: None,
@@ -466,8 +470,12 @@ impl Setup {
             self.images.insert(i, img);
         }
         let mut answer = None;
+        let win = ctx.content_rect();
+        let modal_w = (win.width() - 64.0).clamp(760.0, 1340.0);
+        let preview_w = (modal_w - 320.0).max(440.0);
+        let preview_h = (win.height() - 160.0).clamp(480.0, 820.0);
         egui::Modal::new(egui::Id::unique("print_setup")).show(ctx, |ui| {
-            ui.set_width(880.0);
+            ui.set_width(modal_w);
             if self.printers.is_empty() {
                 ui.heading("Print");
                 ui.add_space(6.0);
@@ -491,7 +499,7 @@ impl Setup {
                     self.options(ui, &mut answer);
                 });
                 ui.add_space(14.0);
-                ui.vertical(|ui| self.preview(ui));
+                ui.vertical(|ui| self.preview(ui, vec2(preview_w, preview_h)));
             });
         });
         answer
@@ -608,7 +616,7 @@ impl Setup {
         });
     }
 
-    fn preview(&mut self, ui: &mut egui::Ui) {
+    fn preview(&mut self, ui: &mut egui::Ui, size: egui::Vec2) {
         let (first, last) = self.range();
         let count = last - first + 1;
         self.shown = self.shown.min(count - 1);
@@ -617,14 +625,57 @@ impl Setup {
         let (pw, ph) = self.sizes.get(idx).copied().unwrap_or((595.0, 842.0));
         let p = place(pw, ph, &s, self.orient == Orient::Auto);
 
-        let (area, resp) = ui.allocate_exact_size(vec2(540.0, 520.0), Sense::click());
+        let (area, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(area);
-        painter.rect_filled(area, 6.0, ui.visuals().extreme_bg_color);
+        painter.rect_filled(area, 8.0, ui.visuals().extreme_bg_color);
 
-        // The sheet, as large as fits.
+        // Zoom & pan interactions.
+        if resp.double_clicked() {
+            if self.preview_zoom > 1.05 {
+                self.preview_zoom = 1.0;
+                self.preview_pan = egui::Vec2::ZERO;
+            } else {
+                self.preview_zoom = 1.75;
+            }
+        }
+        if resp.hovered() {
+            let z = ui.input(|i| i.zoom_delta());
+            if (z - 1.0).abs() > 0.001 {
+                self.preview_zoom = (self.preview_zoom * z).clamp(1.0, 3.0);
+                if self.preview_zoom <= 1.01 {
+                    self.preview_pan = egui::Vec2::ZERO;
+                }
+            } else if self.preview_zoom <= 1.01 {
+                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                if dy < -0.5 && self.shown + 1 < count {
+                    self.shown += 1;
+                } else if dy > 0.5 && self.shown > 0 {
+                    self.shown -= 1;
+                }
+            } else {
+                let d = ui.input(|i| i.smooth_scroll_delta);
+                self.preview_pan += d;
+            }
+        }
+        if resp.dragged() && self.preview_zoom > 1.01 {
+            self.preview_pan += resp.drag_delta();
+        }
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) && self.shown + 1 < count {
+                self.shown += 1;
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && self.shown > 0 {
+                self.shown -= 1;
+            }
+        }
+
+        // The sheet, as large as fits, scaled by preview_zoom.
         let (sw, sh) = (s.phys_w / s.dpi_x, s.phys_h / s.dpi_y);
-        let k = ((area.width() - 40.0) / sw).min((area.height() - 40.0) / sh);
-        let sheet = Rect::from_center_size(area.center(), vec2(sw * k, sh * k));
+        let fit_k = ((area.width() - 36.0) / sw).min((area.height() - 36.0) / sh);
+        let k = fit_k * self.preview_zoom;
+        let sheet_size = vec2(sw * k, sh * k);
+        let max_pan = ((sheet_size - area.size()) * 0.5 + vec2(24.0, 24.0)).max(egui::Vec2::ZERO);
+        self.preview_pan = self.preview_pan.clamp(-max_pan, max_pan);
+        let sheet = Rect::from_center_size(area.center() + self.preview_pan, sheet_size);
         painter.rect_filled(sheet.translate(vec2(0.0, 3.0)).expand(1.0), 1.0, Color32::from_black_alpha(70));
         painter.rect_filled(sheet, 0.0, Color32::WHITE);
         // Device pixels to screen.
@@ -642,19 +693,19 @@ impl Setup {
         let gray = self.color_device && !self.color;
         if self.tex.as_ref().is_none_or(|(key, _)| *key != (idx, gray)) {
             if let Some((w, h, rgba)) = self.images.get(&idx) {
-                let mut px = rgba.clone();
-                if gray {
+                let img = if gray {
+                    let mut px = rgba.clone();
                     for c in px.chunks_exact_mut(4) {
                         let y = (0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32) as u8;
                         c[..3].fill(y);
                     }
-                }
-                let img = ColorImage::from_rgba_unmultiplied([*w, *h], &px);
+                    ColorImage::from_rgba_unmultiplied([*w, *h], &px)
+                } else {
+                    ColorImage::from_rgba_unmultiplied([*w, *h], rgba)
+                };
                 self.tex = Some(((idx, gray), ui.ctx().load_texture("print_preview", img, TextureOptions::LINEAR)));
-            } else {
-                if self.asked.insert(idx) {
-                    let _ = self.want.send(idx);
-                }
+            } else if self.asked.insert(idx) {
+                let _ = self.want.send(idx);
             }
         }
         // The next sheet is rendered ahead so paging through is quick.
@@ -681,15 +732,6 @@ impl Setup {
                 egui::Spinner::new().paint_at(ui, Rect::from_center_size(page.center(), vec2(24.0, 24.0)));
             }
         }
-        // Scroll over the preview to page through.
-        if resp.hovered() {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            if dy < -0.5 && self.shown + 1 < count {
-                self.shown += 1;
-            } else if dy > 0.5 && self.shown > 0 {
-                self.shown -= 1;
-            }
-        }
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -700,7 +742,22 @@ impl Setup {
             if ui.add_enabled(self.shown + 1 < count, egui::Button::new(">")).clicked() {
                 self.shown += 1;
             }
-            ui.add_space(10.0);
+            ui.separator();
+            if ui.add_enabled(self.preview_zoom > 1.01, egui::Button::new("-")).on_hover_text("Zoom out").clicked() {
+                self.preview_zoom = (self.preview_zoom - 0.25).max(1.0);
+                if self.preview_zoom <= 1.01 {
+                    self.preview_pan = egui::Vec2::ZERO;
+                }
+            }
+            let zlabel = if self.preview_zoom <= 1.01 { "Fit".to_string() } else { format!("{:.0}%", self.preview_zoom * 100.0) };
+            if ui.button(zlabel).on_hover_text("Reset preview zoom (or double-click preview)").clicked() {
+                self.preview_zoom = 1.0;
+                self.preview_pan = egui::Vec2::ZERO;
+            }
+            if ui.add_enabled(self.preview_zoom < 2.99, egui::Button::new("+")).on_hover_text("Zoom in").clicked() {
+                self.preview_zoom = (self.preview_zoom + 0.25).min(3.0);
+            }
+            ui.add_space(8.0);
             let (mw, mh) = s.mm();
             let paper = match self.papers.iter().find(|(id, _)| *id == self.paper) {
                 Some((_, name)) => name.clone(),
@@ -708,12 +765,12 @@ impl Setup {
             };
             let mut info = format!("Page {} on {paper}", idx + 1);
             if p.fit < 0.995 {
-                info.push_str(&format!(" - shrunk to {:.0}%", p.fit * 100.0));
+                info.push_str(&format!(" · shrunk to {:.0}%", p.fit * 100.0));
             }
             if self.copies > 1 {
-                info.push_str(&format!(" - {} copies", self.copies));
+                info.push_str(&format!(" · {} copies", self.copies));
             }
-            ui.label(egui::RichText::new(info).weak());
+            ui.add(egui::Label::new(egui::RichText::new(info).weak()).truncate());
         });
     }
 }
@@ -725,7 +782,7 @@ impl Setup {
 /// Render and spool the pages on a background thread.
 pub fn start(
     job: PrintJob,
-    bytes: Arc<Vec<u8>>,
+    bytes: PdfBytes,
     password: String,
     title: String,
     tx: Sender<Progress>,
@@ -760,14 +817,14 @@ fn run(
     last: usize,
     auto_turn: bool,
     copies: u32,
-    bytes: Arc<Vec<u8>>,
+    bytes: PdfBytes,
     password: &str,
     title: &str,
     output: Option<&str>,
     tx: &Sender<Progress>,
     wake: &dyn Fn(),
 ) -> Result<(), String> {
-    let pdf = render::open_pdf(bytes, password).map_err(|_| "Cannot read the PDF for printing.".to_string())?;
+    let pdf = render::open_pdf(&bytes, password).map_err(|_| "Cannot read the PDF for printing.".to_string())?;
     let pages = pdf.pages();
     let settings = render::interpreter_settings();
     let mut cache = RenderCache::new();
@@ -854,8 +911,8 @@ fn run(
 /// write files, such as "Microsoft Print to PDF"). Used by the Explorer
 /// "Print" command and by `ProtoPDF --print`.
 pub fn print_file(path: &std::path::Path, printer: Option<&str>, output: Option<&str>) -> Result<(), String> {
-    let bytes = Arc::new(std::fs::read(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?);
-    let pages = render::open_pdf(bytes.clone(), "").map_err(|_| "Cannot read the PDF.".to_string())?.pages().len();
+    let bytes = PdfBytes::open_file(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let pages = render::open_pdf(&bytes, "").map_err(|_| "Cannot read the PDF.".to_string())?.pages().len();
     if pages == 0 {
         return Err("The PDF has no pages.".into());
     }

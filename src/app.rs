@@ -2,9 +2,10 @@
 
 use crate::edit::{self, FormValue, Op};
 use crate::info::{DocInfo, Target, WidgetKind};
+use crate::pdf_bytes::PdfBytes;
 use crate::print;
 use crate::register;
-use crate::render::{Job, Kind, OpenError, Out, Pool};
+use crate::render::{Job, Kind, OpenError, Out, Pool, Speculative, quantize_page_width};
 use crate::settings::Settings;
 use crate::sign::{self, Level, SigInfo};
 use crate::text::{PageText, lower_chars};
@@ -14,23 +15,25 @@ use eframe::egui::{
     Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Vec2, ViewportCommand, pos2, vec2,
 };
+use lopdf::ObjectId;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use lopdf::ObjectId;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 /// Screen pixels per PDF point at 100% zoom.
 const PT_TO_PX: f32 = 96.0 / 72.0;
 const GAP: f32 = 14.0;
 const MARGIN: f32 = 18.0;
-const THUMB_PX: u32 = 180;
-const SIDEBAR_W: f32 = 248.0;
+const SIDEBAR_MIN_W: f32 = 220.0;
+const SIDEBAR_MAX_W: f32 = 540.0;
 const PANEL_W: f32 = 300.0;
 /// Room left under the last page and above a fitted page for the floating find bar.
 const BOTTOM_PAD: f32 = 170.0;
 const FIND_BAR_ROOM: f32 = 84.0;
 const TEX_BUDGET: usize = 420 << 20;
+const THUMB_BUDGET: usize = 96 << 20;
 const ZOOMS: [f32; 16] =
     [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 6.0];
 /// Size of a visible signature, in points.
@@ -78,12 +81,16 @@ struct PageTex {
     bytes: usize,
 }
 
-type Snap = (Arc<Vec<u8>>, String);
+type Snap = (PdfBytes, String);
 
 struct Doc {
     path: Option<PathBuf>,
-    bytes: Arc<Vec<u8>>,
-    saved: Arc<Vec<u8>>,
+    /// Canonical/absolute path, computed once when the path changes.
+    abs_path: Option<PathBuf>,
+    bytes: PdfBytes,
+    saved: PdfBytes,
+    /// True until the initial background file open finishes.
+    initial_open: bool,
     password: String,
     pool: Pool,
     /// Page sizes in points. Kept from the previous version while an edited
@@ -91,15 +98,17 @@ struct Doc {
     sizes: Vec<(f32, f32)>,
     loaded: bool,
     tex: HashMap<usize, PageTex>,
-    thumbs: HashMap<usize, TextureHandle>,
+    thumbs: HashMap<usize, PageTex>,
     texts: HashMap<usize, Arc<PageText>>,
+    /// Cached vertical page layout for `(sizes.len(), zoom.to_bits())`.
+    layout_cache: Option<(usize, u32, Layout)>,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
 }
 
 impl Doc {
     fn dirty(&self) -> bool {
-        !Arc::ptr_eq(&self.bytes, &self.saved)
+        !self.initial_open && !self.bytes.ptr_eq(&self.saved)
     }
 
     fn name(&self) -> String {
@@ -108,6 +117,15 @@ impl Doc {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled.pdf".into())
+    }
+
+    fn cached_layout(&mut self, zoom: f32) -> &Layout {
+        let key = (self.sizes.len(), zoom.to_bits());
+        let valid = self.layout_cache.as_ref().is_some_and(|(n, z, _)| (*n, *z) == key);
+        if !valid {
+            self.layout_cache = Some((key.0, key.1, layout(&self.sizes, zoom)));
+        }
+        &self.layout_cache.as_ref().unwrap().2
     }
 }
 
@@ -191,8 +209,11 @@ enum Act {
     ScrollBy(Vec2),
     ScrollEnd(bool),
     Rotate(i32, bool),
+    RotatePage(usize, i32),
     Delete,
+    DeletePage(usize),
     MovePage(bool),
+    MovePageAt(usize, bool),
     InsertPdf(bool),
     ExtractDialog,
     Extract(Vec<usize>),
@@ -212,6 +233,7 @@ enum Act {
     ShowSigs,
     EditSigned(bool),
     ToggleThumbs,
+    ToggleOverview,
     TogglePanel,
     ToggleTheme,
     MakeDefault,
@@ -250,11 +272,72 @@ impl Layout {
 fn want_width(size: (f32, f32), ppt: f32, ppp: f32, max_side: f32) -> u32 {
     let (w, h) = (size.0 * ppt * ppp, size.1 * ppt * ppp);
     let s = (max_side / w.max(h).max(1.0)).min(1.0);
-    let mut v = (w * s).round().max(16.0) as u32;
-    if v == THUMB_PX {
-        v += 1;
+    quantize_page_width(w * s)
+}
+
+/// Snap a preview's physical pixel width into clean tiers so resizing the sidebar
+/// or overview cards reuses cached textures without thrashing renders.
+fn thumb_bucket(display_w: f32, ppp: f32) -> u32 {
+    let px = (display_w * ppp).ceil() as u32;
+    const TIERS: [u32; 5] = [240, 360, 480, 640, 840];
+    TIERS.iter().copied().find(|&t| t >= px).unwrap_or(840)
+}
+
+fn evict_lru(map: &mut HashMap<usize, PageTex>, budget: usize, keep: usize) {
+    let mut total: usize = map.values().map(|t| t.bytes).sum();
+    while total > budget && map.len() > 1 {
+        let Some(old) = map
+            .iter()
+            .filter(|(p, _)| **p != keep)
+            .min_by_key(|(_, t)| t.used)
+            .map(|(p, _)| *p)
+        else {
+            break;
+        };
+        total -= map.remove(&old).map(|t| t.bytes).unwrap_or(0);
     }
-    v
+}
+
+/// Precomputed vertical row tops for virtually scrolled preview grids.
+struct GridRows {
+    count: usize,
+    tw_bits: u32,
+    cols: usize,
+    tops: Vec<f32>,
+    total_h: f32,
+}
+
+impl GridRows {
+    fn build(sizes: &[(f32, f32)], tw: f32, cols: usize, pad_y: f32) -> Self {
+        let rows = sizes.len().div_ceil(cols);
+        let mut tops = Vec::with_capacity(rows);
+        let mut y = 0.0f32;
+        for r in 0..rows {
+            tops.push(y);
+            let mut max_h = 0.0f32;
+            for c in 0..cols {
+                if let Some(s) = sizes.get(r * cols + c) {
+                    let h = (tw * (s.1 / s.0.max(1.0)).clamp(0.2, 3.0)).round();
+                    max_h = max_h.max(h);
+                }
+            }
+            y += max_h + pad_y;
+        }
+        Self { count: sizes.len(), tw_bits: tw.to_bits(), cols, tops, total_h: y }
+    }
+
+    fn matches(&self, count: usize, tw: f32, cols: usize) -> bool {
+        self.count == count && self.tw_bits == tw.to_bits() && self.cols == cols
+    }
+
+    fn row_h(&self, r: usize) -> f32 {
+        let top = self.tops[r];
+        self.tops.get(r + 1).copied().unwrap_or(self.total_h) - top
+    }
+
+    fn first_visible(&self, top_y: f32) -> usize {
+        self.tops.partition_point(|&t| t <= top_y).saturating_sub(1)
+    }
 }
 
 pub struct App {
@@ -269,9 +352,26 @@ pub struct App {
     cur_page: usize,
     page_field: String,
     show_thumbs: bool,
+    /// Full-window page overview grid mode (Ctrl+G).
+    overview: bool,
     thumb_follow: usize,
     thumb_view: (f32, f32),
     thumb_scroll: Option<f32>,
+    thumb_rows: Option<GridRows>,
+    overview_rows: Option<GridRows>,
+    /// Hover quick-peek state for sidebar previews: (page, hover_started, anchor_y, sidebar_right_x).
+    peek_hover: Option<(usize, Instant, f32, f32)>,
+    peek_shown: Option<usize>,
+    /// True while zero-parse DocInfo extraction is still running in `Pool`.
+    info_pending: bool,
+    /// Debounce timer for continuous wheel/pinch zoom or live Fit resize.
+    zoom_debounce: Option<Instant>,
+    /// Cached recent files (verified off the UI thread so slow/offline SMB paths never stall).
+    recent_cache: Vec<PathBuf>,
+    recent_rx: Option<Receiver<Vec<PathBuf>>>,
+    /// Cached Windows/Linux default-app status so menu frames do zero registry reads.
+    is_default_cache: Option<bool>,
+    sidebar_w_dirty: bool,
     tool: Tool,
     search: Search,
     sel: Option<Sel>,
@@ -309,7 +409,7 @@ pub struct App {
     script: Vec<String>,
     /// Digital signatures found in the open document, already checked.
     sigs: Vec<SigInfo>,
-    sig_rx: Option<Receiver<(Arc<Vec<u8>>, Vec<SigInfo>)>>,
+    sig_rx: Option<Receiver<(PdfBytes, Vec<SigInfo>)>>,
     show_sigs: bool,
     sign_draft: Option<SignDraft>,
     /// The user agreed to change a signed document.
@@ -317,7 +417,6 @@ pub struct App {
     pending_edit: Option<(Op, Option<usize>, &'static str)>,
     /// Links, contents, comments and form fields of the open document.
     info: Option<Arc<DocInfo>>,
-    info_rx: Option<Receiver<(Arc<Vec<u8>>, Option<DocInfo>)>>,
     side_tab: SideTab,
     /// Form values typed in but not yet written into the document, by field.
     form_edits: HashMap<ObjectId, FormValue>,
@@ -346,17 +445,16 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, shot: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        preopen: Option<(PathBuf, Pool)>,
+        shot: Option<PathBuf>,
+        settings: Settings,
+    ) -> Self {
         // Ctrl +/- zoom the document, not the whole interface.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
         let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-        let mut settings = Settings::load();
-        // --theme light|dark: for screenshots; not remembered.
-        if let Some(t) = arg("--theme") {
-            settings.light = t == "light";
-            settings.persist = false;
-        }
         theme::install(&cc.egui_ctx, !settings.light);
         let pal = theme::palette(!settings.light);
         let mut app = Self {
@@ -370,10 +468,21 @@ impl App {
             view_size: vec2(800.0, 600.0),
             cur_page: 0,
             page_field: String::new(),
-            show_thumbs: false,
+            show_thumbs: true,
+            overview: false,
             thumb_follow: usize::MAX,
             thumb_view: (0.0, 0.0),
             thumb_scroll: None,
+            thumb_rows: None,
+            overview_rows: None,
+            peek_hover: None,
+            peek_shown: None,
+            info_pending: false,
+            zoom_debounce: None,
+            recent_cache: Vec::new(),
+            recent_rx: None,
+            is_default_cache: None,
+            sidebar_w_dirty: false,
             tool: Tool::Select,
             search: Search::default(),
             sel: None,
@@ -408,7 +517,6 @@ impl App {
             edit_signed_ok: false,
             pending_edit: None,
             info: None,
-            info_rx: None,
             side_tab: SideTab::Pages,
             form_edits: HashMap::new(),
             active_field: None,
@@ -427,7 +535,6 @@ impl App {
             pal,
             sig_hidden: false,
         };
-        app.show_thumbs = true;
         // --panel: start with the document panel open (for screenshots).
         if args.iter().any(|a| a == "--panel") {
             app.show_panel = true;
@@ -444,56 +551,111 @@ impl App {
         if let Some(p) = arg("--page").and_then(|p| p.parse::<usize>().ok()) {
             app.jump = Some(p.saturating_sub(1));
         }
-        if let Some(file) = file {
-            app.load(&cc.egui_ctx, &file);
+        if let Some((path, pool)) = preopen {
+            let ctx = cc.egui_ctx.clone();
+            pool.set_wake(move || ctx.request_repaint());
+            app.install_opening_doc(&cc.egui_ctx, &path, pool);
+        } else {
+            app.refresh_recent(&cc.egui_ctx);
         }
         app
     }
 
-    fn pool(ctx: &egui::Context, bytes: &Arc<Vec<u8>>, password: &str) -> Pool {
+    /// Populate recent files immediately from settings, then verify existence on a
+    /// background thread so slow or offline network (UNC) paths never freeze the UI.
+    fn refresh_recent(&mut self, ctx: &egui::Context) {
+        self.recent_cache = self.settings.recent.clone();
+        let list = self.settings.recent.clone();
+        if list.is_empty() {
+            self.recent_rx = None;
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let kept: Vec<PathBuf> = list
+                .into_iter()
+                .filter(|p| {
+                    // Keep UNC/network paths without blocking startup on offline servers;
+                    // local paths are checked cheaply on disk.
+                    let s = p.to_string_lossy();
+                    s.starts_with("\\\\") || p.exists()
+                })
+                .collect();
+            let _ = tx.send(kept);
+            ctx.request_repaint();
+        });
+        self.recent_rx = Some(rx);
+    }
+
+    fn pool(ctx: &egui::Context, bytes: &PdfBytes, password: &str) -> Pool {
         let ctx = ctx.clone();
         Pool::new(bytes.clone(), password.to_string(), move || ctx.request_repaint())
     }
 
+    fn install_opening_doc(&mut self, ctx: &egui::Context, path: &Path, pool: Pool) {
+        let empty = PdfBytes::empty();
+        let abs_path = std::path::absolute(path).ok();
+        self.doc = Some(Doc {
+            path: Some(path.to_path_buf()),
+            abs_path,
+            saved: empty.clone(),
+            bytes: empty,
+            initial_open: true,
+            pool,
+            password: String::new(),
+            sizes: Vec::new(),
+            loaded: false,
+            tex: HashMap::new(),
+            thumbs: HashMap::new(),
+            texts: HashMap::new(),
+            layout_cache: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        });
+        self.init_zoom = true;
+        self.scroll = Vec2::ZERO;
+        self.set_scroll = Some(Vec2::ZERO);
+        self.cur_page = 0;
+        self.overview = false;
+        self.sel = None;
+        self.draft = None;
+        self.tool = Tool::Select;
+        self.reset_search();
+        self.status.clear();
+        self.sign_draft = None;
+        self.edit_signed_ok = false;
+        self.pending_edit = None;
+        self.show_sigs = false;
+        self.back.clear();
+        self.sig_hidden = false;
+        self.sigs.clear();
+        self.sig_rx = None;
+        self.info = None;
+        self.info_pending = true;
+        self.form_edits.clear();
+        self.active_field = None;
+        self.choice_open = None;
+        self.note_open = None;
+        self.note_draft = None;
+        self.thumb_rows = None;
+        self.overview_rows = None;
+        self.peek_hover = None;
+        self.peek_shown = None;
+        self.settings.add_recent(path);
+        self.refresh_recent(ctx);
+    }
+
     fn load(&mut self, ctx: &egui::Context, path: &Path) {
-        match std::fs::read(path) {
-            Ok(data) => {
-                let bytes = Arc::new(data);
-                self.doc = Some(Doc {
-                    path: Some(path.to_path_buf()),
-                    saved: bytes.clone(),
-                    pool: Self::pool(ctx, &bytes, ""),
-                    bytes,
-                    password: String::new(),
-                    sizes: Vec::new(),
-                    loaded: false,
-                    tex: HashMap::new(),
-                    thumbs: HashMap::new(),
-                    texts: HashMap::new(),
-                    undo: Vec::new(),
-                    redo: Vec::new(),
-                });
-                self.init_zoom = true;
-                self.scroll = Vec2::ZERO;
-                self.set_scroll = Some(Vec2::ZERO);
-                self.cur_page = 0;
-                self.sel = None;
-                self.draft = None;
-                self.tool = Tool::Select;
-                self.reset_search();
-                self.status.clear();
-                self.sign_draft = None;
-                self.edit_signed_ok = false;
-                self.pending_edit = None;
-                self.show_sigs = false;
-                self.back.clear();
-                self.sig_hidden = false;
-                self.check_signatures(ctx);
-                self.read_info(ctx);
-                self.settings.add_recent(path);
-            }
-            Err(e) => self.error = Some(format!("Cannot open {}\n{e}", path.display())),
-        }
+        let wake_ctx = ctx.clone();
+        let spec = Speculative {
+            page: 0,
+            view_w: self.view_size.x.max(400.0),
+            ppp: ctx.pixels_per_point(),
+            thumb_px: Some(if self.settings.thumb_compact { 240 } else { 360 }),
+        };
+        let pool = Pool::open_path(path.to_path_buf(), Some(Box::new(move || wake_ctx.request_repaint())), Some(spec));
+        self.install_opening_doc(ctx, path, pool);
     }
 
     /// Show another file in this window. The file that was open goes to the top
@@ -504,10 +666,6 @@ impl App {
             return;
         }
         self.load(ctx, path);
-        // Still the old document: the file could not be read, and the error is on screen.
-        if self.doc.as_ref().and_then(|d| d.path.as_deref()) != Some(path) {
-            return;
-        }
         self.print_setup = None;
         self.password = None;
         self.extract = None;
@@ -518,28 +676,8 @@ impl App {
         self.thumb_scroll = Some(0.0);
         if let Some(prev) = prev {
             self.settings.add_recent(&prev);
+            self.refresh_recent(ctx);
         }
-    }
-
-    /// Read links, contents, comments and form fields of the current bytes, off the UI thread.
-    fn read_info(&mut self, ctx: &egui::Context) {
-        self.info = None;
-        self.info_rx = None;
-        self.form_edits.clear();
-        self.active_field = None;
-        self.choice_open = None;
-        self.note_open = None;
-        self.note_draft = None;
-        let Some(doc) = &self.doc else { return };
-        let (bytes, password) = (doc.bytes.clone(), doc.password.clone());
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let info = std::panic::catch_unwind(|| crate::info::extract(&bytes, &password)).unwrap_or(None);
-            let _ = tx.send((bytes, info));
-            ctx.request_repaint();
-        });
-        self.info_rx = Some(rx);
     }
 
     fn is_dirty(&self) -> bool {
@@ -558,17 +696,21 @@ impl App {
     }
 
     /// Where the view is now: page and height on it in points.
-    fn position(&self) -> Option<(usize, f32)> {
-        let doc = self.doc.as_ref()?;
+    fn position(&mut self) -> Option<(usize, f32)> {
+        let zoom = self.zoom;
+        let scroll_y = self.scroll.y;
+        let doc = self.doc.as_mut()?;
         if doc.sizes.is_empty() {
             return None;
         }
-        let lay = layout(&doc.sizes, self.zoom);
-        let page = lay.page_at(self.scroll.y);
-        Some((page, ((self.scroll.y - lay.tops[page]) / lay.ppt).max(0.0)))
+        let lay = doc.cached_layout(zoom);
+        let page = lay.page_at(scroll_y);
+        Some((page, ((scroll_y - lay.tops[page]) / lay.ppt).max(0.0)))
     }
 
-    /// Look for digital signatures in the current bytes and check them, off the UI thread.
+    /// Verify digital signatures in the current bytes, off the UI thread.
+    /// Only invoked when zero-parse inspection confirmed signature fields exist,
+    /// so unsigned 100+ MB files never scan or download all bytes over SMB.
     fn check_signatures(&mut self, ctx: &egui::Context) {
         self.sigs.clear();
         self.sig_rx = None;
@@ -578,7 +720,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let sigs = if sign::has_signature_marker(&bytes) {
-                std::panic::catch_unwind(|| sign::verify_all(&bytes)).unwrap_or_default()
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sign::verify_all(&bytes))).unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -601,13 +743,24 @@ impl App {
         doc.pool = Self::pool(ctx, &snap.0, &snap.1);
         doc.bytes = snap.0;
         doc.password = snap.1;
+        doc.initial_open = false;
         doc.loaded = false;
+        doc.layout_cache = None;
+        self.thumb_rows = None;
+        self.overview_rows = None;
         self.sel = None;
         self.draft = None;
         self.sign_draft = None;
         self.reset_search();
-        self.check_signatures(ctx);
-        self.read_info(ctx);
+        self.sigs.clear();
+        self.sig_rx = None;
+        self.info = None;
+        self.info_pending = true;
+        self.form_edits.clear();
+        self.active_field = None;
+        self.choice_open = None;
+        self.note_open = None;
+        self.note_draft = None;
         match jump {
             Some(p) => self.jump = Some(p),
             None => self.set_scroll = Some(self.scroll),
@@ -616,42 +769,72 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let mut failed = None;
+        let mut run_sig_check = false;
+        let mut page_uploads = 0usize;
+        let mut thumb_uploads = 0usize;
+        let mut more_pending = false;
+
         if let Some(doc) = self.doc.as_mut() {
             while let Ok(out) = doc.pool.rx.try_recv() {
                 match out {
-                    Out::Opened(sizes) => {
+                    Out::Opened { bytes, sizes } => {
+                        if doc.initial_open {
+                            doc.bytes = bytes.clone();
+                            doc.saved = bytes;
+                            doc.initial_open = false;
+                        }
                         doc.sizes = sizes;
                         doc.loaded = true;
                         doc.tex.clear();
                         doc.thumbs.clear();
                         doc.texts.clear();
+                        doc.layout_cache = None;
+                        self.thumb_rows = None;
+                        self.overview_rows = None;
                         self.cur_page = self.cur_page.min(doc.sizes.len().saturating_sub(1));
                     }
-                    Out::Failed(e) => failed = Some(e),
-                    Out::Image { page, width, w, h, rgba } => {
-                        if !doc.loaded || rgba.len() != w * h * 4 {
+                    Out::Info { info, has_signatures } => {
+                        self.info = Some(Arc::new(info));
+                        self.info_pending = false;
+                        if has_signatures {
+                            run_sig_check = true;
+                        }
+                    }
+                    Out::Failed(e, maybe_bytes) => {
+                        if let Some(b) = maybe_bytes {
+                            if doc.initial_open && doc.bytes.is_empty() {
+                                doc.bytes = b.clone();
+                                doc.saved = b;
+                            }
+                        }
+                        failed = Some(e);
+                    }
+                    Out::PageImage { page, width, image } => {
+                        if !doc.loaded {
                             continue;
                         }
-                        let img = egui::ColorImage::from_rgba_premultiplied([w, h], &rgba);
-                        if width == THUMB_PX {
-                            let tex = ctx.load_texture(format!("t{page}"), img, TextureOptions::LINEAR);
-                            doc.thumbs.insert(page, tex);
-                        } else {
-                            let tex = ctx.load_texture(format!("p{page}"), img, TextureOptions::LINEAR);
-                            doc.tex.insert(page, PageTex { tex, width, used: self.frame, bytes: w * h * 4 });
-                            let mut total: usize = doc.tex.values().map(|t| t.bytes).sum();
-                            while total > TEX_BUDGET && doc.tex.len() > 1 {
-                                let Some(old) = doc
-                                    .tex
-                                    .iter()
-                                    .filter(|(p, _)| **p != page)
-                                    .min_by_key(|(_, t)| t.used)
-                                    .map(|(p, _)| *p)
-                                else {
-                                    break;
-                                };
-                                total -= doc.tex.remove(&old).map(|t| t.bytes).unwrap_or(0);
-                            }
+                        let bytes = image.size[0] * image.size[1] * 4;
+                        let tex = ctx.load_texture(format!("p{page}"), image, TextureOptions::LINEAR);
+                        doc.tex.insert(page, PageTex { tex, width, used: self.frame, bytes });
+                        evict_lru(&mut doc.tex, TEX_BUDGET, page);
+                        page_uploads += 1;
+                        if page_uploads >= 2 {
+                            more_pending = true;
+                            break;
+                        }
+                    }
+                    Out::ThumbImage { page, width, image } => {
+                        if !doc.loaded {
+                            continue;
+                        }
+                        let bytes = image.size[0] * image.size[1] * 4;
+                        let tex = ctx.load_texture(format!("t{page}"), image, TextureOptions::LINEAR);
+                        doc.thumbs.insert(page, PageTex { tex, width, used: self.frame, bytes });
+                        evict_lru(&mut doc.thumbs, THUMB_BUDGET, page);
+                        thumb_uploads += 1;
+                        if thumb_uploads >= 6 {
+                            more_pending = true;
+                            break;
                         }
                     }
                     Out::Text { page, text } => {
@@ -661,15 +844,23 @@ impl App {
                     }
                 }
             }
-            if doc.thumbs.len() > 400 {
-                let cur = self.cur_page;
-                doc.thumbs.retain(|p, _| p.abs_diff(cur) < 150);
-            }
+        }
+        if more_pending {
+            ctx.request_repaint();
+        }
+        if run_sig_check {
+            self.check_signatures(ctx);
         }
         match failed {
             Some(OpenError::NeedPassword) => {
+                self.info_pending = false;
                 let wrong = self.doc.as_ref().is_some_and(|d| !d.password.is_empty());
                 self.password = Some((String::new(), wrong));
+            }
+            Some(OpenError::Io(msg)) => {
+                self.doc = None;
+                self.info_pending = false;
+                self.error = Some(msg);
             }
             Some(OpenError::Invalid) => {
                 let doc = self.doc.as_mut().unwrap();
@@ -680,25 +871,24 @@ impl App {
                 } else {
                     let name = doc.name();
                     self.doc = None;
+                    self.info_pending = false;
                     self.error = Some(format!("{name} is not a PDF file that can be read."));
                 }
             }
             None => {}
         }
 
-        if let Some(rx) = &self.info_rx {
-            if let Ok((bytes, info)) = rx.try_recv() {
-                self.info_rx = None;
-                if self.doc.as_ref().is_some_and(|d| Arc::ptr_eq(&d.bytes, &bytes)) {
-                    self.info = info.map(Arc::new);
-                }
+        if let Some(rx) = &self.recent_rx {
+            if let Ok(list) = rx.try_recv() {
+                self.recent_rx = None;
+                self.recent_cache = list;
             }
         }
 
         if let Some(rx) = &self.sig_rx {
             if let Ok((bytes, sigs)) = rx.try_recv() {
                 self.sig_rx = None;
-                if self.doc.as_ref().is_some_and(|d| Arc::ptr_eq(&d.bytes, &bytes)) {
+                if self.doc.as_ref().is_some_and(|d| d.bytes.ptr_eq(&bytes)) {
                     self.sigs = sigs;
                 }
             }
@@ -710,13 +900,16 @@ impl App {
                 match done {
                     EditDone::Signed(Ok(bytes), path) => {
                         // The signed file is on disk already: it becomes the open document.
-                        let snap = Arc::new(bytes);
+                        let snap = PdfBytes::from_vec(bytes);
                         if let Some(doc) = self.doc.as_mut() {
                             doc.undo.clear();
                             doc.redo.clear();
                             doc.saved = snap.clone();
                             doc.path = Some(path.clone());
+                            doc.abs_path = std::path::absolute(&path).ok();
                         }
+                        self.settings.add_recent(&path);
+                        self.refresh_recent(ctx);
                         self.replace(ctx, (snap, String::new()), None);
                         self.edit_signed_ok = false;
                         self.status = format!("Signed and saved as {}", path.display());
@@ -733,7 +926,7 @@ impl App {
                             }
                             doc.redo.clear();
                         }
-                        self.replace(ctx, (Arc::new(bytes), String::new()), jump);
+                        self.replace(ctx, (PdfBytes::from_vec(bytes), String::new()), jump);
                         self.status = label.to_string();
                         if let Some(next) = self.after_edit.take() {
                             self.queued.push(next);
@@ -902,7 +1095,7 @@ impl App {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(move || edit::apply(&bytes, &password, op))
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || edit::apply(&bytes, &password, op)))
                 .unwrap_or_else(|_| Err("This PDF could not be edited.".into()));
             let _ = tx.send(EditDone::Replace(res, jump, label));
             ctx.request_repaint();
@@ -911,18 +1104,46 @@ impl App {
         self.status = "Working...".into();
     }
 
-    fn save_to(&mut self, path: &Path) -> bool {
+    fn save_to(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let Some(doc) = self.doc.as_mut() else { return false };
         let tmp = path.with_extension("pdf.saving");
-        let res = std::fs::write(&tmp, &**doc.bytes).and_then(|_| std::fs::rename(&tmp, path));
-        match res {
+        if let Err(e) = std::fs::write(&tmp, &*doc.bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            self.error = Some(format!("Cannot save {}\n{e}", path.display()));
+            return false;
+        }
+        // Windows refuses to rename over a file while a memory-mapped view of it
+        // is still alive; release any mapped views held in undo/redo/saved first.
+        let target_abs = std::path::absolute(path).ok();
+        let overwriting_open = target_abs.is_some() && target_abs == doc.abs_path;
+        let prev_saved = if overwriting_open && doc.saved.is_mapped() {
+            for (b, _) in doc.undo.iter_mut().chain(doc.redo.iter_mut()) {
+                if b.is_mapped() {
+                    *b = b.to_owned_bytes();
+                }
+            }
+            if doc.bytes.is_mapped() {
+                doc.bytes = doc.bytes.to_owned_bytes();
+                doc.pool = Self::pool(ctx, &doc.bytes, &doc.password);
+            }
+            Some(std::mem::replace(&mut doc.saved, PdfBytes::empty()))
+        } else {
+            None
+        };
+        match std::fs::rename(&tmp, path) {
             Ok(()) => {
                 doc.saved = doc.bytes.clone();
                 doc.path = Some(path.to_path_buf());
+                doc.abs_path = target_abs;
                 self.status = format!("Saved {}", path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string()));
+                self.settings.add_recent(path);
+                self.refresh_recent(ctx);
                 true
             }
             Err(e) => {
+                if let Some(old) = prev_saved {
+                    doc.saved = old;
+                }
                 let _ = std::fs::remove_file(&tmp);
                 self.error = Some(format!("Cannot save {}\n{e}", path.display()));
                 false
@@ -947,14 +1168,14 @@ impl App {
         Some(path)
     }
 
-    fn save(&mut self, ask: bool) -> bool {
+    fn save(&mut self, ctx: &egui::Context, ask: bool) -> bool {
         let existing = self.doc.as_ref().and_then(|d| d.path.clone());
         let path = match existing {
             Some(p) if !ask => Some(p),
             _ => self.save_as_dialog(""),
         };
         match path {
-            Some(p) => self.save_to(&p),
+            Some(p) => self.save_to(ctx, &p),
             None => false,
         }
     }
@@ -1004,7 +1225,7 @@ impl App {
         }
         let img = sign::preview_pdf(SIG_W, SIG_H, &name, &d.reason)
             .ok()
-            .and_then(|pdf| crate::render::render_one(Arc::new(pdf), "", 0, px, 4096));
+            .and_then(|pdf| crate::render::render_one(PdfBytes::from_vec(pdf), "", 0, px, 4096));
         let tex = img.map(|(w, h, mut rgba)| {
             // Rendered on white; take the white out so the page shows through, as it will in the signed file.
             for c in rgba.chunks_exact_mut(4) {
@@ -1090,10 +1311,10 @@ impl App {
                 }
             }
             Act::Save => {
-                self.save(false);
+                self.save(ctx, false);
             }
             Act::SaveAs => {
-                self.save(true);
+                self.save(ctx, true);
             }
             Act::Print => {
                 let Some(doc) = &self.doc else { return };
@@ -1176,6 +1397,12 @@ impl App {
                 self.show_hit(hit);
             }
             Act::ZoomStep(up) => {
+                if self.overview {
+                    let step = if up { 40.0 } else { -40.0 };
+                    self.settings.overview_w = (self.settings.overview_w + step).clamp(160.0, 460.0);
+                    self.settings.save();
+                    return;
+                }
                 let z = self.zoom;
                 let next = if up {
                     ZOOMS.iter().copied().find(|v| *v > z * 1.01).unwrap_or(6.0)
@@ -1183,14 +1410,17 @@ impl App {
                     ZOOMS.iter().rev().copied().find(|v| *v < z * 0.99).unwrap_or(0.25)
                 };
                 self.fit = Fit::None;
+                self.zoom_debounce = None;
                 self.set_zoom(next);
             }
             Act::Zoom(z) => {
                 self.fit = Fit::None;
+                self.zoom_debounce = None;
                 self.set_zoom(z);
             }
             Act::Fit(fit) => {
                 self.fit = fit;
+                self.zoom_debounce = None;
                 let z = self.fit_zoom(fit);
                 self.set_zoom(z);
                 if fit == Fit::Page && n > 0 {
@@ -1200,6 +1430,7 @@ impl App {
             }
             Act::Jump(p) => {
                 if n > 0 {
+                    self.overview = false;
                     self.jump = Some(p.min(n - 1));
                 }
             }
@@ -1214,15 +1445,31 @@ impl App {
                 let pages = if all { (0..n).collect() } else { vec![cur] };
                 self.run_edit(ctx, Op::Rotate { pages, degrees: deg }, Some(cur), "Rotated");
             }
+            Act::RotatePage(page, deg) => {
+                if page < n {
+                    self.run_edit(ctx, Op::Rotate { pages: vec![page], degrees: deg }, Some(page), "Rotated");
+                }
+            }
             Act::Delete => {
                 if n > 1 {
                     self.run_edit(ctx, Op::Delete { pages: vec![cur] }, Some(cur.min(n - 2)), "Page deleted");
+                }
+            }
+            Act::DeletePage(page) => {
+                if n > 1 && page < n {
+                    self.run_edit(ctx, Op::Delete { pages: vec![page] }, Some(page.min(n - 2)), "Page deleted");
                 }
             }
             Act::MovePage(down) => {
                 let to = if down { cur + 1 } else { cur.wrapping_sub(1) };
                 if to < n {
                     self.run_edit(ctx, Op::Move { from: cur, to }, Some(to), "Page moved");
+                }
+            }
+            Act::MovePageAt(page, down) => {
+                let to = if down { page + 1 } else { page.wrapping_sub(1) };
+                if page < n && to < n {
+                    self.run_edit(ctx, Op::Move { from: page, to }, Some(to), "Page moved");
                 }
             }
             Act::InsertPdf(at_end) => {
@@ -1253,7 +1500,7 @@ impl App {
                 let (tx, rx) = channel();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let res = std::panic::catch_unwind(|| edit::apply(&bytes, &password, Op::Keep { pages }))
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit::apply(&bytes, &password, Op::Keep { pages })))
                         .unwrap_or_else(|_| Err("These pages could not be extracted.".into()))
                         .and_then(|out| std::fs::write(&path, out).map_err(|e| format!("Cannot save {}\n{e}", path.display())));
                     let _ = tx.send(EditDone::Export(res, path));
@@ -1288,6 +1535,15 @@ impl App {
             Act::ToggleThumbs => {
                 self.show_thumbs = !self.show_thumbs;
                 self.thumb_follow = usize::MAX;
+                self.peek_hover = None;
+                self.peek_shown = None;
+            }
+            Act::ToggleOverview => {
+                if n > 0 {
+                    self.overview = !self.overview;
+                    self.peek_hover = None;
+                    self.peek_shown = None;
+                }
             }
             Act::TogglePanel => {
                 self.show_panel = !self.show_panel;
@@ -1300,6 +1556,7 @@ impl App {
                 self.settings.save();
             }
             Act::MakeDefault => {
+                self.is_default_cache = None;
                 match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| register::register(&exe)).and_then(|()| register::make_default()) {
                     Ok(msg) => self.status = msg,
                     Err(e) => self.error = Some(format!("Could not make ProtoPDF the default PDF app\n{e}")),
@@ -1311,6 +1568,7 @@ impl App {
                     (Some(pw), Some(doc)) => {
                         doc.pool = Self::pool(ctx, &doc.bytes, &pw);
                         doc.password = pw;
+                        self.info_pending = true;
                     }
                     _ => self.doc = None,
                 }
@@ -1319,7 +1577,7 @@ impl App {
                 self.confirm_close = false;
                 // 0 = save, 1 = discard, 2 = stay.
                 let switch = self.switch_to.take();
-                if answer == 1 || (answer == 0 && self.save(false)) {
+                if answer == 1 || (answer == 0 && self.save(ctx, false)) {
                     match switch {
                         Some(path) => self.switch_doc(ctx, &path),
                         None => {
@@ -1371,12 +1629,14 @@ impl App {
                             self.back.remove(0);
                         }
                     }
+                    self.overview = false;
                     self.jump = Some(page.min(n - 1));
                     self.jump_offset = y;
                 }
             }
             Act::Back => {
                 if let Some((page, y)) = self.back.pop() {
+                    self.overview = false;
                     self.jump = Some(page);
                     self.jump_offset = y;
                 }
@@ -1516,6 +1776,9 @@ impl App {
         if hit(ctrl, Key::F) {
             acts.push(Act::Find);
         }
+        if hit(ctrl, Key::G) {
+            acts.push(Act::ToggleOverview);
+        }
         if hit(ctrl, Key::Plus) || hit(ctrl, Key::Equals) {
             acts.push(Act::ZoomStep(true));
         }
@@ -1551,6 +1814,8 @@ impl App {
                 self.sign_draft = None;
                 self.note_draft = None;
                 self.tool = Tool::Select;
+            } else if self.overview {
+                self.overview = false;
             } else if !self.search.query.is_empty() {
                 self.search.query.clear();
             } else {
@@ -1559,7 +1824,13 @@ impl App {
         }
         let zoom = ctx.input(|i| i.zoom_delta());
         if (zoom - 1.0).abs() > 0.001 && self.doc.is_some() {
-            acts.push(Act::Zoom(self.zoom * zoom));
+            if self.overview {
+                self.settings.overview_w = (self.settings.overview_w * zoom).clamp(160.0, 460.0);
+            } else {
+                self.fit = Fit::None;
+                self.set_zoom(self.zoom * zoom);
+                self.zoom_debounce = Some(Instant::now());
+            }
         }
 
         if hit(Modifiers::ALT, Key::ArrowLeft) {
@@ -1620,15 +1891,15 @@ impl App {
         if !d.dirty() {
             return Some(0);
         }
-        d.undo.iter().rev().position(|(b, _)| Arc::ptr_eq(b, &d.saved)).map(|k| k + 1)
+        d.undo.iter().rev().position(|(b, _)| b.ptr_eq(&d.saved)).map(|k| k + 1)
     }
 
     fn recent_files(&self, max: usize) -> Vec<PathBuf> {
-        self.settings.recent.iter().filter(|p| p.exists()).take(max).cloned().collect()
+        self.recent_cache.iter().take(max).cloned().collect()
     }
 
     /// The menu behind the file name: every command, including the ones without a button.
-    fn title_menu(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    fn title_menu(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let has = self.doc.as_ref().is_some_and(|d| d.loaded);
         let n = self.doc.as_ref().map_or(0, |d| d.sizes.len());
         let dirty = self.is_dirty();
@@ -1763,6 +2034,9 @@ impl App {
                 acts.push(Act::Fit(Fit::Page));
             }
             ui.separator();
+            if item(ui, has, if self.overview { "Exit page overview" } else { "Page overview" }, "Ctrl+G") {
+                acts.push(Act::ToggleOverview);
+            }
             if item(ui, true, if self.show_thumbs { "Hide the sidebar" } else { "Show the sidebar" }, "") {
                 acts.push(Act::ToggleThumbs);
             }
@@ -1778,7 +2052,8 @@ impl App {
             }
         });
         ui.separator();
-        if register::is_default() {
+        let is_default = *self.is_default_cache.get_or_insert_with(register::is_default);
+        if is_default {
             item(ui, false, "ProtoPDF is the default PDF app", "");
         } else if item(ui, true, "Make ProtoPDF the default PDF app...", "") {
             acts.push(Act::MakeDefault);
@@ -1844,6 +2119,10 @@ impl App {
                         if theme::icon_button(ui, &p, Icon::PanelRight, 32.0, true, panel_open, tip).clicked() {
                             acts.push(Act::TogglePanel);
                         }
+                        let otip = if self.overview { "Back to reading view (Ctrl+G)" } else { "Page overview grid (Ctrl+G)" };
+                        if theme::icon_button(ui, &p, Icon::Grid, 32.0, true, self.overview, otip).clicked() {
+                            acts.push(Act::ToggleOverview);
+                        }
                         theme::vdivider(ui, &p);
                     }
                     if theme::icon_button(ui, &p, Icon::Printer, 32.0, has && !printing, false, "Print (Ctrl+P)").clicked() {
@@ -1895,95 +2174,153 @@ impl App {
     fn side_panel(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         let has = self.doc.as_ref().is_some_and(|d| d.loaded && !d.sizes.is_empty());
-        let cur_path = self.doc.as_ref().and_then(|d| d.path.as_ref()).and_then(|p| std::path::absolute(p).ok());
-        let recent = self.recent_files(if has { 4 } else { 8 });
+        let cur_path = self.doc.as_ref().and_then(|d| d.abs_path.clone());
+        let recent = self.recent_files(if has { 3 } else { 8 });
         let can_back = !self.back.is_empty();
         let frame = Frame::NONE.fill(p.side).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 6 });
-        egui::Panel::left("side").resizable(false).exact_size(SIDEBAR_W).frame(frame).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal(|ui| {
-                ui.set_height(40.0);
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if theme::icon_button(ui, &p, Icon::Sidebar, 32.0, true, false, "Hide the sidebar").clicked() {
-                    acts.push(Act::ToggleThumbs);
+        let panel_resp = egui::Panel::left("side")
+            .resizable(true)
+            .default_size(self.settings.sidebar_w)
+            .size_range(SIDEBAR_MIN_W..=SIDEBAR_MAX_W)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.set_height(40.0);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if theme::icon_button(ui, &p, Icon::Sidebar, 32.0, true, false, "Hide the sidebar").clicked() {
+                        acts.push(Act::ToggleThumbs);
+                    }
+                    if theme::icon_button(ui, &p, Icon::ChevronLeft, 32.0, can_back, false, "Back to where the link was (Alt+Left)").clicked() {
+                        acts.push(Act::Back);
+                    }
+                    if has {
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let otip = if self.overview { "Exit page overview (Ctrl+G)" } else { "All pages overview (Ctrl+G)" };
+                            if theme::icon_button(ui, &p, Icon::Grid, 30.0, true, self.overview, otip).clicked() {
+                                acts.push(Act::ToggleOverview);
+                            }
+                            if self.side_tab == SideTab::Pages {
+                                let (ic, tip) = if self.settings.thumb_compact {
+                                    (Icon::SingleCol, "Switch to large page previews")
+                                } else {
+                                    (Icon::TwoCol, "Switch to compact grid previews")
+                                };
+                                if theme::icon_button(ui, &p, ic, 30.0, true, false, tip).clicked() {
+                                    self.settings.thumb_compact = !self.settings.thumb_compact;
+                                    self.thumb_rows = None;
+                                    self.thumb_follow = usize::MAX;
+                                    self.peek_hover = None;
+                                    self.peek_shown = None;
+                                    self.settings.save();
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                if theme::nav_row(ui, &p, Icon::Save, "Save as", "", has && !self.busy()).on_hover_text("Save this PDF in a folder you choose").clicked() {
+                    acts.push(Act::SaveAs);
                 }
-                if theme::icon_button(ui, &p, Icon::ChevronLeft, 32.0, can_back, false, "Back to where the link was (Alt+Left)").clicked() {
-                    acts.push(Act::Back);
+                if theme::nav_row(ui, &p, Icon::Folder, "Open file", "Ctrl O", true).clicked() {
+                    acts.push(Act::Open);
                 }
-            });
-            ui.add_space(6.0);
-            if theme::nav_row(ui, &p, Icon::Save, "Save as", "", has && !self.busy()).on_hover_text("Save this PDF in a folder you choose").clicked() {
-                acts.push(Act::SaveAs);
-            }
-            if theme::nav_row(ui, &p, Icon::Folder, "Open file", "Ctrl O", true).clicked() {
-                acts.push(Act::Open);
-            }
-            if theme::nav_row(ui, &p, Icon::Search, "Find in document", "Ctrl F", has).clicked() {
-                acts.push(Act::Find);
-            }
+                if theme::nav_row(ui, &p, Icon::Search, "Find in document", "Ctrl F", has).clicked() {
+                    acts.push(Act::Find);
+                }
 
-            let footer_h = 46.0;
-            let recent_h = if recent.is_empty() { 0.0 } else { 40.0 + recent.len() as f32 * 36.0 };
-            if has {
-                ui.add_space(16.0);
-                let tab = self.side_tabs(ui);
-                ui.add_space(10.0);
-                let h = (ui.available_height() - recent_h - footer_h - 6.0).max(90.0);
-                let w = ui.available_width();
-                ui.allocate_ui(vec2(w, h), |ui| {
-                    ui.set_min_size(vec2(w, h));
-                    match tab {
-                        SideTab::Pages => self.thumb_grid(ui, acts),
-                        SideTab::Contents => self.outline_list(ui, acts),
-                        SideTab::Comments => {
-                            ScrollArea::vertical().auto_shrink(false).id_salt("comments").show(ui, |ui| {
-                                ui.add_space(2.0);
-                                self.comment_list(ui, acts, usize::MAX);
-                            });
+                let footer_h = 46.0;
+                let show_recent_list = !has || self.settings.recent_open;
+                let recent_h = if recent.is_empty() {
+                    0.0
+                } else if show_recent_list {
+                    36.0 + recent.len() as f32 * 36.0
+                } else {
+                    34.0
+                };
+                if has {
+                    ui.add_space(12.0);
+                    let tab = self.side_tabs(ui);
+                    ui.add_space(8.0);
+                    let h = (ui.available_height() - recent_h - footer_h - 6.0).max(110.0);
+                    let w = ui.available_width();
+                    ui.allocate_ui(vec2(w, h), |ui| {
+                        ui.set_min_size(vec2(w, h));
+                        match tab {
+                            SideTab::Pages => self.thumb_grid(ui, acts),
+                            SideTab::Contents => self.outline_list(ui, acts),
+                            SideTab::Comments => {
+                                ScrollArea::vertical().auto_shrink(false).id_salt("comments").show(ui, |ui| {
+                                    ui.add_space(2.0);
+                                    self.comment_list(ui, acts, usize::MAX);
+                                });
+                            }
+                        }
+                    });
+                }
+                if !recent.is_empty() {
+                    ui.add_space(10.0);
+                    let head_h = 24.0;
+                    let (hrect, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), head_h), if has { Sense::click() } else { Sense::hover() });
+                    let painter = ui.painter();
+                    if has && hresp.hovered() {
+                        painter.rect_filled(hrect, 6.0, p.hover);
+                    }
+                    painter.text(pos2(hrect.left() + 10.0, hrect.center().y), Align2::LEFT_CENTER, "Recent", FontId::proportional(13.0), p.muted);
+                    if has {
+                        let ic = if self.settings.recent_open { Icon::ChevronDown } else { Icon::ChevronRight };
+                        theme::paint_icon(painter, Rect::from_center_size(pos2(hrect.right() - 14.0, hrect.center().y), vec2(14.0, 14.0)), ic, p.muted);
+                        if hresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if self.settings.recent_open { "Collapse recent files for larger previews" } else { "Show recent files" }).clicked() {
+                            self.settings.recent_open = !self.settings.recent_open;
+                            self.settings.save();
                         }
                     }
-                });
-            }
-            if !recent.is_empty() {
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Recent").size(13.0).color(p.muted));
-                });
-                ui.add_space(4.0);
-                for r in &recent {
-                    let name = r.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let here = cur_path.as_ref() == Some(r);
-                    let resp = theme::list_row(ui, &p, &name, here).on_hover_text(r.display().to_string());
-                    if resp.clicked() && !here {
-                        acts.push(Act::Switch(r.clone()));
+                    if show_recent_list {
+                        ui.add_space(2.0);
+                        for r in &recent {
+                            let name = r.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            let here = cur_path.as_ref() == Some(r);
+                            let resp = theme::list_row(ui, &p, &name, here).on_hover_text(r.display().to_string());
+                            if resp.clicked() && !here {
+                                acts.push(Act::Switch(r.clone()));
+                            }
+                        }
                     }
                 }
-            }
 
-            let rest = ui.available_height() - footer_h;
-            if rest > 0.0 {
-                ui.add_space(rest);
-            }
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, p.border);
-            ui.horizontal(|ui| {
-                ui.set_height(44.0);
-                ui.add_space(8.0);
-                let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                ui.painter().rect_filled(r, 6.0, p.accent);
-                theme::paint_icon(ui.painter(), r.shrink(4.0), Icon::File, Color32::WHITE);
-                ui.add_space(4.0);
-                ui.label(RichText::new("ProtoPDF").font(theme::medium(14.0)).color(p.text));
-                ui.label(RichText::new(env!("CARGO_PKG_VERSION")).size(13.0).color(p.muted));
-                ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                    let (ic, tip) = if p.dark { (Icon::Sun, "Switch to light mode") } else { (Icon::Moon, "Switch to dark mode") };
-                    if theme::icon_button(ui, &p, ic, 32.0, true, false, tip).clicked() {
-                        acts.push(Act::ToggleTheme);
-                    }
+                let rest = ui.available_height() - footer_h;
+                if rest > 0.0 {
+                    ui.add_space(rest);
+                }
+                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(line, 0.0, p.border);
+                ui.horizontal(|ui| {
+                    ui.set_height(44.0);
+                    ui.add_space(8.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    ui.painter().rect_filled(r, 6.0, p.accent);
+                    theme::paint_icon(ui.painter(), r.shrink(4.0), Icon::File, Color32::WHITE);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("ProtoPDF").font(theme::medium(14.0)).color(p.text));
+                    ui.label(RichText::new(env!("CARGO_PKG_VERSION")).size(13.0).color(p.muted));
+                    ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                        let (ic, tip) = if p.dark { (Icon::Sun, "Switch to light mode") } else { (Icon::Moon, "Switch to dark mode") };
+                        if theme::icon_button(ui, &p, ic, 32.0, true, false, tip).clicked() {
+                            acts.push(Act::ToggleTheme);
+                        }
+                    });
                 });
             });
-        });
+        let actual_w = panel_resp.response.rect.width().clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        if (actual_w - self.settings.sidebar_w).abs() > 1.0 {
+            self.settings.sidebar_w = actual_w;
+            self.sidebar_w_dirty = true;
+        }
+        if self.sidebar_w_dirty && !ui.ctx().input(|i| i.pointer.primary_down()) {
+            self.sidebar_w_dirty = false;
+            self.settings.save();
+        }
     }
 
     /// Pages / Contents / Comments. Returns the tab to show (one that has something in it).
@@ -2024,34 +2361,51 @@ impl App {
         shown
     }
 
-    /// Page thumbnails, two to a row.
+    /// Page previews in the sidebar: large single-column by default (resizable with
+    /// the sidebar), or an adaptive compact grid, with HiDPI crispness and hover quick-peek.
     fn thumb_grid(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
-        let Some(doc) = self.doc.as_mut() else { return };
+        let ppp = ui.ctx().pixels_per_point();
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        let compact = self.settings.thumb_compact;
+        let edit_ok = self.doc.as_ref().is_some_and(|d| d.loaded) && !self.busy();
+        let frame_no = self.frame;
         let cur = self.cur_page;
-        let jobs = &mut self.jobs_thumb;
-        let sizes = &doc.sizes;
-        let thumbs = &doc.thumbs;
-        let loaded = doc.loaded;
-        let width = ui.available_width() - 6.0;
+        let width = (ui.available_width() - 6.0).max(80.0);
         let gap = 10.0;
-        let cell = ((width - gap) * 0.5).floor();
-        let tw = (cell - 16.0).clamp(40.0, 100.0);
-        let th = |s: &(f32, f32)| (tw * (s.1 / s.0.max(1.0)).clamp(0.2, 3.0)).round();
-        let rows = sizes.len().div_ceil(2);
-        let row_h = |r: usize| {
-            let b = sizes.get(2 * r + 1).map(th).unwrap_or(0.0);
-            th(&sizes[2 * r]).max(b) + 36.0
+        let cols = if compact {
+            ((width + gap) / 138.0).floor().clamp(2.0, 4.0) as usize
+        } else {
+            1
         };
+        let cell = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).floor();
+        let tw = if cols == 1 {
+            (cell - 20.0).clamp(120.0, 480.0)
+        } else {
+            (cell - 12.0).clamp(64.0, 180.0)
+        };
+        let pad_y = if cols == 1 { 40.0 } else { 34.0 };
+        let want_px = thumb_bucket(tw, ppp);
+        let sidebar_right = ui.max_rect().right() + 10.0;
+
+        let Some(doc) = self.doc.as_mut() else { return };
+        let n = doc.sizes.len();
+        let loaded = doc.loaded;
+        if self.thumb_rows.as_ref().is_none_or(|g| !g.matches(n, tw, cols)) {
+            self.thumb_rows = Some(GridRows::build(&doc.sizes, tw, cols, pad_y));
+        }
+        let grid = self.thumb_rows.as_ref().unwrap();
+        let rows = grid.tops.len();
 
         // Keep the current page in sight when it changes.
         if self.thumb_follow != cur && loaded && rows > 0 {
             self.thumb_follow = cur;
-            let r = (cur / 2).min(rows - 1);
-            let top: f32 = (0..r).map(row_h).sum();
+            let r = (cur / cols).min(rows - 1);
+            let top = grid.tops[r];
+            let h = grid.row_h(r);
             let (v_top, v_h) = self.thumb_view;
-            if top < v_top || top + row_h(r) > v_top + v_h {
-                self.thumb_scroll = Some((top - 30.0).max(0.0));
+            if top < v_top || top + h > v_top + v_h {
+                self.thumb_scroll = Some((top - 24.0).max(0.0));
             }
         }
 
@@ -2060,45 +2414,219 @@ impl App {
             area = area.vertical_scroll_offset(y);
         }
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let mut hovered_thumb: Option<(usize, f32)> = None;
+        let jobs = &mut self.jobs_thumb;
+        let sizes = &doc.sizes;
+        let thumbs = &mut doc.thumbs;
+        let full_tex = &doc.tex;
+
         let out = area.show_viewport(ui, |ui, viewport| {
-            let total: f32 = (0..rows).map(row_h).sum();
-            let (rect, _) = ui.allocate_exact_size(vec2(width, total.max(viewport.height())), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(width, grid.total_h.max(viewport.height())), Sense::hover());
             let painter = ui.painter();
-            let mut y = 0.0;
-            for r in 0..rows {
-                let h = row_h(r);
-                if y + h >= viewport.top() && y <= viewport.bottom() {
-                    for c in 0..2 {
-                        let i = 2 * r + c;
-                        let Some(s) = sizes.get(i) else { break };
-                        let x0 = rect.left() + c as f32 * (cell + gap);
-                        let tr = Rect::from_min_size(pos2((x0 + (cell - tw) * 0.5).round(), rect.top() + y + 6.0), vec2(tw, th(s)));
-                        let resp = ui.interact(tr.expand(5.0), ui.scope_id().with(("thumb", i)), Sense::click());
-                        if resp.clicked() {
-                            acts.push(Act::Jump(i));
-                        }
-                        if i == cur {
-                            painter.rect_stroke(tr.expand(5.0), 7.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
-                        } else if resp.hovered() {
-                            painter.rect_stroke(tr.expand(5.0), 7.0, Stroke::new(1.0, p.faint), StrokeKind::Inside);
-                        }
-                        painter.rect_filled(tr, 2.0, Color32::WHITE);
-                        match thumbs.get(&i) {
-                            Some(tex) => {
-                                painter.image(tex.id(), tr, uv, Color32::WHITE);
-                            }
-                            None if loaded => jobs.push(Job { page: i, kind: Kind::Render(THUMB_PX) }),
-                            None => {}
-                        }
-                        painter.rect_stroke(tr, 2.0, Stroke::new(1.0, Color32::from_black_alpha(40)), StrokeKind::Outside);
-                        let (font, color) = if i == cur { (theme::medium(12.0), p.text) } else { (FontId::proportional(12.0), p.muted) };
-                        painter.text(pos2(tr.center().x, tr.bottom() + 9.0), Align2::CENTER_TOP, (i + 1).to_string(), font, color);
-                    }
+            if rows == 0 {
+                return;
+            }
+            let r0 = grid.first_visible(viewport.top());
+            for r in r0..rows {
+                let y = grid.tops[r];
+                if y > viewport.bottom() {
+                    break;
                 }
-                y += h;
+                for c in 0..cols {
+                    let i = r * cols + c;
+                    let Some(s) = sizes.get(i) else { break };
+                    let th = (tw * (s.1 / s.0.max(1.0)).clamp(0.2, 3.0)).round();
+                    let x0 = rect.left() + c as f32 * (cell + gap);
+                    let tr = Rect::from_min_size(pos2((x0 + (cell - tw) * 0.5).round(), rect.top() + y + 6.0), vec2(tw, th));
+                    let card = tr.expand(5.0);
+                    let resp = ui.interact(card, ui.scope_id().with(("thumb", i)), Sense::click());
+                    if resp.clicked() {
+                        acts.push(Act::Jump(i));
+                    }
+                    if resp.hovered() {
+                        hovered_thumb = Some((i, tr.center().y));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(format!("Go to page {}", i + 1)).clicked() {
+                            acts.push(Act::Jump(i));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(edit_ok, egui::Button::new("Rotate right")).clicked() {
+                            acts.push(Act::RotatePage(i, 90));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok, egui::Button::new("Rotate left")).clicked() {
+                            acts.push(Act::RotatePage(i, -90));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok && i > 0, egui::Button::new("Move up")).clicked() {
+                            acts.push(Act::MovePageAt(i, false));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok && i + 1 < n, egui::Button::new("Move down")).clicked() {
+                            acts.push(Act::MovePageAt(i, true));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok && n > 1, egui::Button::new("Delete page")).clicked() {
+                            acts.push(Act::DeletePage(i));
+                            ui.close();
+                        }
+                    });
+
+                    // Subtle paper shadow for large previews.
+                    if cols == 1 {
+                        painter.rect_filled(tr.translate(vec2(0.0, 2.0)).expand(1.0), 3.0, Color32::from_black_alpha(if p.dark { 70 } else { 26 }));
+                    }
+                    if i == cur {
+                        painter.rect_stroke(card, 8.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        painter.rect_stroke(card, 8.0, Stroke::new(1.0, p.faint), StrokeKind::Inside);
+                    }
+                    painter.rect_filled(tr, 2.0, Color32::WHITE);
+
+                    let mut need_render = loaded;
+                    if let Some(t) = thumbs.get_mut(&i) {
+                        t.used = frame_no;
+                        painter.image(t.tex.id(), tr, uv, Color32::WHITE);
+                        if t.width >= want_px {
+                            need_render = false;
+                        }
+                    } else if let Some(ft) = full_tex.get(&i) {
+                        painter.image(ft.tex.id(), tr, uv, Color32::WHITE);
+                        if ft.width >= want_px {
+                            need_render = false;
+                        }
+                    }
+                    if need_render {
+                        jobs.push(Job { page: i, kind: Kind::Thumb(want_px) });
+                    }
+
+                    painter.rect_stroke(tr, 2.0, Stroke::new(1.0, Color32::from_black_alpha(40)), StrokeKind::Outside);
+                    let (font, color) = if i == cur { (theme::medium(12.5), p.text) } else { (FontId::proportional(12.0), p.muted) };
+                    painter.text(pos2(tr.center().x, tr.bottom() + 9.0), Align2::CENTER_TOP, (i + 1).to_string(), font, color);
+                }
             }
         });
         self.thumb_view = (out.state.clamped_offset().y, out.inner_rect.height());
+
+        // Hover quick-peek: triggers automatically in compact grid mode (or whenever
+        // Shift is held on any preview) so you can inspect a page without leaving yours.
+        let allow_peek = !self.overview && (compact || shift_held);
+        if allow_peek {
+            if let Some((page, cy)) = hovered_thumb {
+                let now = Instant::now();
+                let delay = if shift_held || self.peek_shown.is_some() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(280)
+                };
+                match self.peek_hover {
+                    Some((prev, started, _, _)) if prev == page => {
+                        self.peek_hover = Some((page, started, cy, sidebar_right));
+                        if started.elapsed() >= delay {
+                            self.peek_shown = Some(page);
+                        } else {
+                            ui.ctx().request_repaint_after(delay - started.elapsed());
+                        }
+                    }
+                    _ => {
+                        self.peek_hover = Some((page, now, cy, sidebar_right));
+                        if delay.is_zero() {
+                            self.peek_shown = Some(page);
+                        } else {
+                            ui.ctx().request_repaint_after(delay);
+                        }
+                    }
+                }
+            } else {
+                self.peek_hover = None;
+                self.peek_shown = None;
+            }
+        } else {
+            self.peek_hover = None;
+            self.peek_shown = None;
+        }
+    }
+
+    /// Floating high-res quick-peek card beside the sidebar when hovering a compact preview.
+    fn quick_peek_overlay(&mut self, ctx: &egui::Context) {
+        let (Some(page), Some((_, _, anchor_y, left_x))) = (self.peek_shown, self.peek_hover) else { return };
+        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(&(pw, ph)) = doc.sizes.get(page) else { return };
+        let p = self.pal;
+        let ppp = ctx.pixels_per_point();
+        let win = ctx.content_rect();
+        let max_w = (win.width() - left_x - 36.0).clamp(240.0, 420.0);
+        let max_h = (win.height() - 120.0).clamp(260.0, 620.0);
+        let aspect = (ph / pw.max(1.0)).clamp(0.3, 2.5);
+        let mut dw = max_w;
+        let mut dh = (dw * aspect).round();
+        if dh > max_h {
+            dh = max_h;
+            dw = (dh / aspect).round();
+        }
+        let want_px = thumb_bucket(dw, ppp);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let card_h = dh + 42.0;
+        let top = (anchor_y - card_h * 0.5).clamp(win.top() + 56.0, (win.bottom() - card_h - 16.0).max(win.top() + 56.0));
+
+        // Pick best available texture and upgrade in background if needed.
+        let mut tex_id = None;
+        let mut need = doc.loaded;
+        if let Some(ft) = doc.tex.get_mut(&page) {
+            ft.used = self.frame;
+            tex_id = Some(ft.tex.id());
+            if ft.width >= want_px {
+                need = false;
+            }
+        }
+        if need {
+            if let Some(tt) = doc.thumbs.get_mut(&page) {
+                tt.used = self.frame;
+                if tex_id.is_none() || tt.width >= want_px {
+                    tex_id = Some(tt.tex.id());
+                }
+                if tt.width >= want_px {
+                    need = false;
+                }
+            }
+        }
+        if need {
+            self.jobs_view.push(Job { page, kind: Kind::Thumb(want_px) });
+        }
+
+        let n = doc.sizes.len();
+        let paper = paper_name(pw, ph);
+        let header = match paper {
+            Some(name) => format!("Page {} of {n}  ·  {name}", page + 1),
+            None => format!("Page {} of {n}", page + 1),
+        };
+        egui::Area::new(egui::Id::unique("thumb_peek"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pos2(left_x + 8.0, top))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(12)
+                    .inner_margin(Margin::same(10))
+                    .shadow(Shadow { offset: [0, 12], blur: 32, spread: 0, color: p.shadow })
+                    .show(ui, |ui| {
+                        ui.set_width(dw);
+                        let (img_rect, _) = ui.allocate_exact_size(vec2(dw, dh), Sense::hover());
+                        ui.painter().rect_filled(img_rect, 3.0, Color32::WHITE);
+                        if let Some(id) = tex_id {
+                            ui.painter().image(id, img_rect, uv, Color32::WHITE);
+                        }
+                        ui.painter().rect_stroke(img_rect, 3.0, Stroke::new(1.0, Color32::from_black_alpha(38)), StrokeKind::Outside);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(header).font(theme::medium(12.5)).color(p.text2));
+                        });
+                    });
+            });
     }
 
     /// The document's bookmarks, with the one being read marked.
@@ -2351,7 +2879,7 @@ impl App {
     /// the current tool wants) and the find bar with page and zoom controls.
     fn overlay(&mut self, ctx: &egui::Context, area: Rect, acts: &mut Vec<Act>) {
         let p = self.pal;
-        if !self.doc.as_ref().is_some_and(|d| d.loaded) {
+        if !self.doc.as_ref().is_some_and(|d| d.loaded) || self.print_setup.is_some() {
             return;
         }
         if let Some(h) = self.hover.clone() {
@@ -2463,53 +2991,89 @@ impl App {
                     ui.add_space(6.0);
                     ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if theme::icon_button(ui, &p, Icon::FitPage, 32.0, true, self.fit == Fit::Page, "Fit page (Ctrl+0)").clicked() {
-                            acts.push(Act::Fit(Fit::Page));
-                        }
-                        if theme::icon_button(ui, &p, Icon::FitWidth, 32.0, true, self.fit == Fit::Width, "Fit width (Ctrl+2)").clicked() {
-                            acts.push(Act::Fit(Fit::Width));
-                        }
-                        theme::vdivider(ui, &p);
-                        if theme::icon_button(ui, &p, Icon::Plus, 30.0, true, false, "Zoom in (Ctrl++)").clicked() {
-                            acts.push(Act::ZoomStep(true));
-                        }
-                        ui.menu_button(RichText::new(format!("{:.0}%", self.zoom * 100.0)).font(theme::mono(13.0)).color(p.text), |ui| {
-                            for z in ZOOMS {
-                                if ui.button(format!("{:.0}%", z * 100.0)).clicked() {
-                                    acts.push(Act::Zoom(z));
-                                    ui.close();
+                        if self.overview {
+                            let done = egui::Button::new(RichText::new("Done").font(theme::medium(13.0)).color(p.on_primary))
+                                .fill(p.primary)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(8)
+                                .min_size(vec2(54.0, 30.0));
+                            if ui.add(done).on_hover_text("Back to reading view (Esc, Ctrl+G)").clicked() {
+                                acts.push(Act::ToggleOverview);
+                            }
+                            theme::vdivider(ui, &p);
+                            if theme::icon_button(ui, &p, Icon::Plus, 30.0, self.settings.overview_w < 459.0, false, "Larger previews (Ctrl++)").clicked() {
+                                self.settings.overview_w = (self.settings.overview_w + 40.0).clamp(160.0, 460.0);
+                                self.settings.save();
+                            }
+                            for (label, w) in [("L", 340.0f32), ("M", 260.0f32), ("S", 190.0f32)] {
+                                let on = (self.settings.overview_w - w).abs() < 25.0;
+                                let b = egui::Button::new(RichText::new(label).font(theme::mono(12.0)).color(if on { p.text } else { p.muted }))
+                                    .fill(if on { p.active } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(7)
+                                    .min_size(vec2(28.0, 28.0));
+                                if ui.add(b).clicked() {
+                                    self.settings.overview_w = w;
+                                    self.settings.save();
                                 }
                             }
-                        });
-                        if theme::icon_button(ui, &p, Icon::Minus, 30.0, true, false, "Zoom out (Ctrl+-)").clicked() {
-                            acts.push(Act::ZoomStep(false));
-                        }
-                        theme::vdivider(ui, &p);
-                        if theme::icon_button(ui, &p, Icon::ChevronRight, 30.0, self.cur_page + 1 < n, false, "Next page").clicked() {
-                            acts.push(Act::Jump(self.cur_page + 1));
-                        }
-                        ui.label(RichText::new(format!("/ {n}")).font(theme::mono(13.0)).color(p.muted));
-                        let field = ui.add(
-                            egui::TextEdit::singleline(&mut self.page_field)
-                                .desired_width(30.0)
-                                .align(Align2::CENTER_CENTER)
-                                .font(theme::mono(13.0))
-                                .margin(Margin::symmetric(4, 3)),
-                        );
-                        if field.lost_focus() {
-                            if let Ok(pg) = self.page_field.trim().parse::<usize>() {
-                                if pg >= 1 && pg - 1 != self.cur_page {
-                                    acts.push(Act::Jump(pg - 1));
+                            if theme::icon_button(ui, &p, Icon::Minus, 30.0, self.settings.overview_w > 161.0, false, "Smaller previews (Ctrl+-)").clicked() {
+                                self.settings.overview_w = (self.settings.overview_w - 40.0).clamp(160.0, 460.0);
+                                self.settings.save();
+                            }
+                            theme::vdivider(ui, &p);
+                            ui.label(RichText::new(format!("{n} {}", if n == 1 { "page" } else { "pages" })).font(theme::mono(12.5)).color(p.muted));
+                            ui.add_space(4.0);
+                            theme::vdivider(ui, &p);
+                        } else {
+                            if theme::icon_button(ui, &p, Icon::FitPage, 32.0, true, self.fit == Fit::Page, "Fit page (Ctrl+0)").clicked() {
+                                acts.push(Act::Fit(Fit::Page));
+                            }
+                            if theme::icon_button(ui, &p, Icon::FitWidth, 32.0, true, self.fit == Fit::Width, "Fit width (Ctrl+2)").clicked() {
+                                acts.push(Act::Fit(Fit::Width));
+                            }
+                            theme::vdivider(ui, &p);
+                            if theme::icon_button(ui, &p, Icon::Plus, 30.0, true, false, "Zoom in (Ctrl++)").clicked() {
+                                acts.push(Act::ZoomStep(true));
+                            }
+                            ui.menu_button(RichText::new(format!("{:.0}%", self.zoom * 100.0)).font(theme::mono(13.0)).color(p.text), |ui| {
+                                for z in ZOOMS {
+                                    if ui.button(format!("{:.0}%", z * 100.0)).clicked() {
+                                        acts.push(Act::Zoom(z));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if theme::icon_button(ui, &p, Icon::Minus, 30.0, true, false, "Zoom out (Ctrl+-)").clicked() {
+                                acts.push(Act::ZoomStep(false));
+                            }
+                            theme::vdivider(ui, &p);
+                            if theme::icon_button(ui, &p, Icon::ChevronRight, 30.0, self.cur_page + 1 < n, false, "Next page").clicked() {
+                                acts.push(Act::Jump(self.cur_page + 1));
+                            }
+                            ui.label(RichText::new(format!("/ {n}")).font(theme::mono(13.0)).color(p.muted));
+                            let field = ui.add(
+                                egui::TextEdit::singleline(&mut self.page_field)
+                                    .desired_width(30.0)
+                                    .align(Align2::CENTER_CENTER)
+                                    .font(theme::mono(13.0))
+                                    .margin(Margin::symmetric(4, 3)),
+                            );
+                            if field.lost_focus() {
+                                if let Ok(pg) = self.page_field.trim().parse::<usize>() {
+                                    if pg >= 1 && pg - 1 != self.cur_page {
+                                        acts.push(Act::Jump(pg - 1));
+                                    }
                                 }
                             }
+                            if !field.has_focus() {
+                                self.page_field = if n > 0 { (self.cur_page + 1).to_string() } else { String::new() };
+                            }
+                            if theme::icon_button(ui, &p, Icon::ChevronLeft, 30.0, self.cur_page > 0, false, "Previous page").clicked() {
+                                acts.push(Act::Jump(self.cur_page.saturating_sub(1)));
+                            }
+                            theme::vdivider(ui, &p);
                         }
-                        if !field.has_focus() {
-                            self.page_field = if n > 0 { (self.cur_page + 1).to_string() } else { String::new() };
-                        }
-                        if theme::icon_button(ui, &p, Icon::ChevronLeft, 30.0, self.cur_page > 0, false, "Previous page").clicked() {
-                            acts.push(Act::Jump(self.cur_page.saturating_sub(1)));
-                        }
-                        theme::vdivider(ui, &p);
 
                         let s = &self.search;
                         if !s.query.trim().is_empty() {
@@ -2617,6 +3181,178 @@ impl App {
         });
     }
 
+    /// Full-window Page Overview Grid: large crisp previews of all pages with
+    /// adjustable size, search hit badges, and hover quick actions.
+    fn overview_grid(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        let ppp = ui.ctx().pixels_per_point();
+        let edit_ok = self.doc.as_ref().is_some_and(|d| d.loaded) && !self.busy();
+        let frame_no = self.frame;
+        let cur = self.cur_page;
+        let avail_w = (ui.available_width() - 16.0).max(200.0);
+        let pad_x = 24.0;
+        let gap = 22.0;
+        let inner_w = (avail_w - 2.0 * pad_x).max(160.0);
+        let target_w = self.settings.overview_w.clamp(160.0, 460.0);
+        let cols = ((inner_w + gap) / (target_w + gap)).floor().max(1.0) as usize;
+        let tw = ((inner_w - gap * (cols - 1) as f32) / cols as f32).min(target_w + 36.0).floor().max(140.0);
+        let grid_w = cols as f32 * tw + (cols - 1) as f32 * gap;
+        let pad_y = 48.0;
+        let want_px = thumb_bucket(tw, ppp);
+
+        let Some(doc) = self.doc.as_mut() else { return };
+        let n = doc.sizes.len();
+        let loaded = doc.loaded;
+        if self.overview_rows.as_ref().is_none_or(|g| !g.matches(n, tw, cols)) {
+            self.overview_rows = Some(GridRows::build(&doc.sizes, tw, cols, pad_y));
+        }
+        let grid = self.overview_rows.as_ref().unwrap();
+        let rows = grid.tops.len();
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let jobs = &mut self.jobs_view;
+        let sizes = &doc.sizes;
+        let thumbs = &mut doc.thumbs;
+        let full_tex = &doc.tex;
+        let search = &self.search;
+
+        ScrollArea::vertical().auto_shrink(false).id_salt("overview_grid").show_viewport(ui, |ui, viewport| {
+            let total_h = (grid.total_h + BOTTOM_PAD).max(viewport.height());
+            let (rect, _) = ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
+            let painter = ui.painter().clone();
+            if rows == 0 {
+                return;
+            }
+            let x_start = rect.left() + ((avail_w - grid_w) * 0.5).max(pad_x);
+            let r0 = grid.first_visible(viewport.top());
+            for r in r0..rows {
+                let y = grid.tops[r];
+                if y > viewport.bottom() {
+                    break;
+                }
+                for c in 0..cols {
+                    let i = r * cols + c;
+                    let Some(s) = sizes.get(i) else { break };
+                    let th = (tw * (s.1 / s.0.max(1.0)).clamp(0.2, 3.0)).round();
+                    let tr = Rect::from_min_size(pos2((x_start + c as f32 * (tw + gap)).round(), rect.top() + y + 18.0), vec2(tw, th));
+                    let card = tr.expand(7.0);
+                    let resp = ui.interact(card, ui.scope_id().with(("ov", i)), Sense::click());
+
+                    // Shadow and card frame.
+                    painter.rect_filled(tr.translate(vec2(0.0, 3.0)).expand(1.5), 3.0, Color32::from_black_alpha(if p.dark { 85 } else { 32 }));
+                    if i == cur {
+                        painter.rect_stroke(card, 10.0, Stroke::new(2.2, p.accent), StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        painter.rect_stroke(card, 10.0, Stroke::new(1.2, p.faint), StrokeKind::Inside);
+                    }
+                    painter.rect_filled(tr, 3.0, Color32::WHITE);
+
+                    let mut need_render = loaded;
+                    if let Some(t) = thumbs.get_mut(&i) {
+                        t.used = frame_no;
+                        painter.image(t.tex.id(), tr, uv, Color32::WHITE);
+                        if t.width >= want_px {
+                            need_render = false;
+                        }
+                    } else if let Some(ft) = full_tex.get(&i) {
+                        painter.image(ft.tex.id(), tr, uv, Color32::WHITE);
+                        if ft.width >= want_px {
+                            need_render = false;
+                        }
+                    }
+                    if need_render {
+                        jobs.push(Job { page: i, kind: Kind::Thumb(want_px) });
+                    }
+                    painter.rect_stroke(tr, 3.0, Stroke::new(1.0, Color32::from_black_alpha(40)), StrokeKind::Outside);
+
+                    // Search hit count badge on matching pages.
+                    if !search.hits.is_empty() {
+                        let start = search.hits.partition_point(|h| h.page < i);
+                        let count = search.hits[start..].iter().take_while(|h| h.page == i).count();
+                        if count > 0 {
+                            let label = format!("{count}");
+                            let g = painter.layout_no_wrap(label, theme::mono(11.0), Color32::WHITE);
+                            let bw = (g.size().x + 12.0).max(22.0);
+                            let badge = Rect::from_min_size(pos2(tr.left() + 6.0, tr.top() + 6.0), vec2(bw, 20.0));
+                            painter.rect_filled(badge, 6.0, p.accent);
+                            painter.galley(badge.center() - g.size() * 0.5, g, Color32::WHITE);
+                        }
+                    }
+
+                    // Hover quick-action pill (rotate / delete) in the top-right corner of the card.
+                    let mut action_clicked = false;
+                    let hover_card = resp.hovered() || ui.rect_contains_pointer(card);
+                    if edit_ok && hover_card {
+                        let btn_sz = 26.0;
+                        let show_del = n > 1;
+                        let pill_w = if show_del { btn_sz * 2.0 + 8.0 } else { btn_sz + 4.0 };
+                        let pill = Rect::from_min_size(pos2(tr.right() - pill_w - 6.0, tr.top() + 6.0), vec2(pill_w, btn_sz + 4.0));
+                        painter.rect_filled(pill, 7.0, p.raised.gamma_multiply(0.94));
+                        painter.rect_stroke(pill, 7.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
+
+                        let rot_r = Rect::from_min_size(pos2(pill.left() + 2.0, pill.top() + 2.0), vec2(btn_sz, btn_sz));
+                        let rot_resp = ui.interact(rot_r, ui.scope_id().with(("ov_rot", i)), Sense::click());
+                        if rot_resp.hovered() {
+                            painter.rect_filled(rot_r, 5.0, p.hover);
+                        }
+                        theme::paint_icon(&painter, Rect::from_center_size(rot_r.center(), vec2(14.0, 14.0)), Icon::Rotate, p.text);
+                        if rot_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Rotate right").clicked() {
+                            acts.push(Act::RotatePage(i, 90));
+                            action_clicked = true;
+                        }
+
+                        if show_del {
+                            let del_r = Rect::from_min_size(pos2(rot_r.right() + 4.0, pill.top() + 2.0), vec2(btn_sz, btn_sz));
+                            let del_resp = ui.interact(del_r, ui.scope_id().with(("ov_del", i)), Sense::click());
+                            if del_resp.hovered() {
+                                painter.rect_filled(del_r, 5.0, p.bad_bg);
+                            }
+                            theme::paint_icon(&painter, Rect::from_center_size(del_r.center(), vec2(14.0, 14.0)), Icon::Trash, if del_resp.hovered() { p.bad } else { p.icon });
+                            if del_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Delete page").clicked() {
+                                acts.push(Act::DeletePage(i));
+                                action_clicked = true;
+                            }
+                        }
+                    }
+
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    if !action_clicked && resp.clicked() {
+                        acts.push(Act::Jump(i));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(format!("Open page {}", i + 1)).clicked() {
+                            acts.push(Act::Jump(i));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(edit_ok, egui::Button::new("Rotate right")).clicked() {
+                            acts.push(Act::RotatePage(i, 90));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok, egui::Button::new("Rotate left")).clicked() {
+                            acts.push(Act::RotatePage(i, -90));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok && i > 0, egui::Button::new("Move earlier")).clicked() {
+                            acts.push(Act::MovePageAt(i, false));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok && i + 1 < n, egui::Button::new("Move later")).clicked() {
+                            acts.push(Act::MovePageAt(i, true));
+                            ui.close();
+                        }
+                        if ui.add_enabled(edit_ok && n > 1, egui::Button::new("Delete page")).clicked() {
+                            acts.push(Act::DeletePage(i));
+                            ui.close();
+                        }
+                    });
+
+                    let (font, color) = if i == cur { (theme::medium(13.0), p.text) } else { (FontId::proportional(12.5), p.muted) };
+                    painter.text(pos2(tr.center().x, tr.bottom() + 11.0), Align2::CENTER_TOP, (i + 1).to_string(), font, color);
+                }
+            }
+        });
+    }
+
     fn pages(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let frame = egui::Frame::NONE.fill(self.pal.canvas);
         if self.doc.as_ref().is_none_or(|d| d.sizes.is_empty()) {
@@ -2631,6 +3367,16 @@ impl App {
             return;
         }
 
+        if self.overview {
+            let view = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                self.view_size = ui.available_size();
+                self.overview_grid(ui, acts);
+            });
+            let ctx = ui.ctx().clone();
+            self.overlay(&ctx, view.response.rect, acts);
+            return;
+        }
+
         let view = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.view_size = ui.available_size();
             let loaded = self.doc.as_ref().is_some_and(|d| d.loaded);
@@ -2642,6 +3388,7 @@ impl App {
                 let z = self.fit_zoom(self.fit);
                 if (z - self.zoom).abs() > 0.002 {
                     self.set_zoom(z);
+                    self.zoom_debounce = Some(Instant::now());
                 }
             }
 
@@ -2649,11 +3396,27 @@ impl App {
             let ppp = ctx.pixels_per_point();
             let max_side = ctx.input(|i| i.max_texture_side).min(8192) as f32;
             let frame_no = self.frame;
+            // While continuously zooming/resizing, keep showing scaled existing
+            // textures and wait ~75ms after motion settles before re-rendering.
+            let defer_rerender = if let Some(since) = self.zoom_debounce {
+                let wait = Duration::from_millis(75);
+                if since.elapsed() < wait {
+                    ctx.request_repaint_after(wait - since.elapsed());
+                    true
+                } else {
+                    self.zoom_debounce = None;
+                    false
+                }
+            } else {
+                false
+            };
             self.update_sig_preview(&ctx, self.zoom * PT_TO_PX * ppp);
             let sig_tex = self.sig_preview.as_ref().and_then(|(_, t)| t.as_ref()).map(|t| t.id());
+            let zoom = self.zoom;
             let doc = self.doc.as_mut().unwrap();
-            let lay = layout(&doc.sizes, self.zoom);
             let n = doc.sizes.len();
+            let _ = doc.cached_layout(zoom);
+            let lay = &doc.layout_cache.as_ref().unwrap().2;
 
             if loaded {
                 if let Some(p) = self.jump.take() {
@@ -2714,15 +3477,20 @@ impl App {
                     painter.rect_filled(r, 0.0, Color32::WHITE);
                     let want = want_width(doc.sizes[i], lay.ppt, ppp, max_side);
                     let mut fresh = false;
+                    let mut has_any = false;
                     if let Some(t) = doc.tex.get_mut(&i) {
                         t.used = frame_no;
+                        has_any = true;
                         fresh = t.width == want;
                         // A bitmap made for this exact size is drawn pixel for pixel.
                         let dst = if fresh { Rect::from_min_size(r.min, t.tex.size_vec2() / ppp) } else { r };
                         painter.image(t.tex.id(), dst, uv, Color32::WHITE);
+                    } else if let Some(tt) = doc.thumbs.get(&i) {
+                        // Show the thumbnail as an instant placeholder while the full page renders.
+                        painter.image(tt.tex.id(), r, uv, Color32::WHITE);
                     }
-                    if !fresh && loaded {
-                        jobs.push(Job { page: i, kind: Kind::Render(want) });
+                    if !fresh && loaded && (!has_any || !defer_rerender) {
+                        jobs.push(Job { page: i, kind: Kind::Page(want) });
                     }
 
                     // Search hits.
@@ -2994,12 +3762,12 @@ impl App {
                     }
                 }
                 // Neighbours are rendered ahead so scrolling does not show blank pages.
-                if loaded {
+                if loaded && !defer_rerender {
                     for i in [visible.last().map(|l| l + 1), first.checked_sub(1)].into_iter().flatten() {
                         if i < n {
                             let want = want_width(doc.sizes[i], lay.ppt, ppp, max_side);
                             if doc.tex.get(&i).map(|t| t.width) != Some(want) {
-                                jobs.push(Job { page: i, kind: Kind::Render(want) });
+                                jobs.push(Job { page: i, kind: Kind::Page(want) });
                             }
                         }
                     }
@@ -3077,9 +3845,7 @@ impl App {
                         if let Some(pos) = resp.hover_pos() {
                             if let Some(i) = locate(pos) {
                                 let p = in_page(i, pos);
-                                let over_text = doc.texts.get(&i).is_some_and(|t| {
-                                    t.glyphs.iter().any(|g| p.x >= g.x0 - 2.0 && p.x <= g.x1 + 2.0 && p.y >= g.y0 && p.y <= g.y1)
-                                });
+                                let over_text = doc.texts.get(&i).is_some_and(|t| t.has_glyph_at(p.x, p.y, 2.0));
                                 if over_text {
                                     ctx.set_cursor_icon(CursorIcon::Text);
                                 }
@@ -3561,7 +4327,7 @@ impl App {
         }
         ctx.request_repaint();
         let settled = match &self.doc {
-            Some(d) => d.loaded && !d.pool.busy() && !self.busy() && self.sig_rx.is_none() && self.info_rx.is_none() && self.queued.is_empty(),
+            Some(d) => d.loaded && !d.pool.busy() && !self.busy() && !self.info_pending && self.sig_rx.is_none() && self.queued.is_empty(),
             None => true,
         };
         self.shot_wait = if settled { self.shot_wait + 1 } else { 0 };
@@ -3606,7 +4372,7 @@ impl App {
                 None => return,
             },
             "saveas" => {
-                self.save_to(Path::new(arg));
+                self.save_to(ctx, Path::new(arg));
                 return;
             }
             "showsigs" => Act::ShowSigs,
@@ -3629,6 +4395,12 @@ impl App {
                 return;
             }
             "theme" => Act::ToggleTheme,
+            "overview" => Act::ToggleOverview,
+            "compact" => {
+                self.settings.thumb_compact = !self.settings.thumb_compact;
+                self.thumb_rows = None;
+                return;
+            }
             // goto:<n> follows the n-th entry of the contents; link:<n> the n-th link on this page.
             "goto" | "link" => {
                 let Some(info) = self.info.clone() else { return };
@@ -3809,7 +4581,7 @@ impl eframe::App for App {
         let width = ctx.content_rect().width();
         let side_open = self.show_thumbs && width >= 720.0;
         let has_pages = self.doc.as_ref().is_some_and(|d| !d.sizes.is_empty());
-        let panel_open = self.show_panel && has_pages && width >= 1020.0 - if side_open { 0.0 } else { SIDEBAR_W };
+        let panel_open = self.show_panel && has_pages && width >= 1020.0 - if side_open { 0.0 } else { self.settings.sidebar_w };
         if side_open {
             self.side_panel(ui, &mut acts);
         }
@@ -3818,6 +4590,9 @@ impl eframe::App for App {
             self.info_panel(ui, &mut acts);
         }
         self.pages(ui, &mut acts);
+        if side_open {
+            self.quick_peek_overlay(&ctx);
+        }
         self.dialogs(&ctx, &mut acts);
         for act in acts {
             self.act(&ctx, act);

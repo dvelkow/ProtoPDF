@@ -1,8 +1,12 @@
-//! Background rendering: a small pool of threads that turn pages into bitmaps
-//! and extract page text. The UI replaces the wanted-job list every frame, so
-//! work that scrolled out of view is dropped without ever being started.
+//! Background rendering: a small pool of threads sharing one parsed PDF that
+//! turn pages into bitmaps and extract page text. The UI replaces the wanted-job
+//! list whenever it changes, so work that scrolled out of view is dropped without
+//! ever being started.
 
+use crate::info::{self, DocInfo};
+use crate::pdf_bytes::PdfBytes;
 use crate::text::{PageText, TGlyph};
+use eframe::egui::ColorImage;
 use hayro::hayro_interpret::font::{FontData, FontQuery, Glyph, GlyphRun, StandardFont};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::TransformExt;
@@ -17,13 +21,16 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
-    /// Render the page so that it is this many pixels wide.
-    Render(u32),
+    /// Render a main document page at this pixel width.
+    Page(u32),
+    /// Render a sidebar/overview preview thumbnail at this pixel width.
+    Thumb(u32),
     Text,
 }
 
@@ -33,16 +40,31 @@ pub struct Job {
     pub kind: Kind,
 }
 
+/// Optional hint used to pre-render the first page right after the file opens,
+/// even before the UI finishes creating its window.
+#[derive(Clone, Copy)]
+pub struct Speculative {
+    pub page: usize,
+    pub view_w: f32,
+    pub ppp: f32,
+    pub thumb_px: Option<u32>,
+}
+
 pub enum OpenError {
     NeedPassword,
     Invalid,
+    Io(String),
 }
 
 pub enum Out {
-    /// Page sizes in points, as displayed (rotation applied).
-    Opened(Vec<(f32, f32)>),
-    Failed(OpenError),
-    Image { page: usize, width: u32, w: usize, h: usize, rgba: Vec<u8> },
+    /// File bytes and page sizes in points, as displayed (rotation applied).
+    Opened { bytes: PdfBytes, sizes: Vec<(f32, f32)> },
+    /// Links, contents, comments, form fields and signature flag, read directly
+    /// from the opened `Pdf` without a second parse.
+    Info { info: DocInfo, has_signatures: bool },
+    Failed(OpenError, Option<PdfBytes>),
+    PageImage { page: usize, width: u32, image: ColorImage },
+    ThumbImage { page: usize, width: u32, image: ColorImage },
     Text { page: usize, text: PageText },
 }
 
@@ -50,12 +72,26 @@ pub enum Out {
 struct State {
     jobs: Vec<Job>,
     running: Vec<Job>,
+    ui_submitted: bool,
     closed: bool,
 }
+
+type WakeFn = Box<dyn Fn() + Send + Sync>;
 
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    wake: Mutex<Option<WakeFn>>,
+}
+
+impl Shared {
+    fn wake(&self) {
+        if let Ok(guard) = self.wake.lock() {
+            if let Some(f) = guard.as_ref() {
+                f();
+            }
+        }
+    }
 }
 
 pub struct Pool {
@@ -64,41 +100,66 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Open from already-loaded bytes (edits, undo/redo, password retry).
     pub fn new(
-        bytes: Arc<Vec<u8>>,
+        bytes: PdfBytes,
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), cv: Condvar::new() });
-        let (tx, rx) = channel();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1))
-            .unwrap_or(2)
-            .clamp(1, 4);
-        for i in 0..threads {
-            let shared = shared.clone();
-            let tx = tx.clone();
-            let bytes = bytes.clone();
-            let password = password.clone();
-            let wake = wake.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("render-{i}"))
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || worker(i == 0, bytes, &password, &shared, &tx, &*wake));
+        Self::spawn(Source::Bytes(bytes), password, Some(Box::new(wake)), None)
+    }
+
+    /// Read from disk and parse on a background thread. Can be called before
+    /// the window is created; attach the UI wake callback later with `set_wake`.
+    pub fn open_path(
+        path: PathBuf,
+        wake: Option<WakeFn>,
+        speculative: Option<Speculative>,
+    ) -> Self {
+        Self::spawn(Source::Path(path), String::new(), wake, speculative)
+    }
+
+    pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.shared.wake.lock() {
+            *guard = Some(Box::new(wake));
         }
+        self.shared.wake();
+    }
+
+    fn spawn(
+        source: Source,
+        password: String,
+        wake: Option<WakeFn>,
+        speculative: Option<Speculative>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            cv: Condvar::new(),
+            wake: Mutex::new(wake),
+        });
+        let (tx, rx) = channel();
+        let shared_bg = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("render-0".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || opener(source, &password, shared_bg, tx, speculative));
         Self { shared, rx }
     }
 
     /// Replace the queue. Jobs are taken from the front, so order is priority.
-    pub fn set_jobs(&self, jobs: Vec<Job>) {
+    pub fn set_jobs(&self, mut jobs: Vec<Job>) {
         let mut st = self.shared.state.lock().unwrap();
+        st.ui_submitted = true;
+        jobs.retain(|j| !st.running.contains(j));
+        if st.jobs == jobs {
+            return;
+        }
+        let n = jobs.len();
         st.jobs = jobs;
-        let State { jobs, running, .. } = &mut *st;
-        jobs.retain(|j| !running.contains(j));
-        let any = !jobs.is_empty();
         drop(st);
-        if any {
+        if n == 1 {
+            self.shared.cv.notify_one();
+        } else if n > 1 {
             self.shared.cv.notify_all();
         }
     }
@@ -116,45 +177,132 @@ impl Drop for Pool {
     }
 }
 
-pub fn open_pdf(bytes: Arc<Vec<u8>>, password: &str) -> Result<Pdf, OpenError> {
-    Pdf::new_with_password(bytes, password).map_err(|e| match e {
+enum Source {
+    Path(PathBuf),
+    Bytes(PdfBytes),
+}
+
+pub fn open_pdf(bytes: &PdfBytes, password: &str) -> Result<Pdf, OpenError> {
+    Pdf::new_with_password(bytes.to_pdf_data(), password).map_err(|e| match e {
         LoadPdfError::Decryption(_) => OpenError::NeedPassword,
         LoadPdfError::Invalid => OpenError::Invalid,
     })
 }
 
-fn worker(
-    lead: bool,
-    bytes: Arc<Vec<u8>>,
+/// Quantize a requested page pixel width slightly so 1-2px layout jitter does not
+/// throw away cached bitmaps.
+pub fn quantize_page_width(w: f32) -> u32 {
+    ((w / 4.0).round() * 4.0).max(16.0) as u32
+}
+
+fn opener(
+    source: Source,
     password: &str,
-    shared: &Shared,
-    tx: &Sender<Out>,
-    wake: &(dyn Fn() + Send + Sync),
+    shared: Arc<Shared>,
+    tx: Sender<Out>,
+    speculative: Option<Speculative>,
 ) {
-    let pdf = match catch_unwind(AssertUnwindSafe(|| open_pdf(bytes, password))) {
-        Ok(Ok(pdf)) => pdf,
-        Ok(Err(e)) => {
-            if lead {
-                let _ = tx.send(Out::Failed(e));
-                wake();
+    let bytes = match source {
+        Source::Bytes(b) => b,
+        Source::Path(p) => match PdfBytes::open_file(&p) {
+            Ok(data) => data,
+            Err(e) => {
+                let _ = tx.send(Out::Failed(OpenError::Io(format!("Cannot open {}\n{e}", p.display())), None));
+                shared.wake();
+                return;
             }
+        },
+    };
+    if shared.state.lock().unwrap().closed {
+        return;
+    }
+
+    let pdf = match catch_unwind(AssertUnwindSafe(|| open_pdf(&bytes, password))) {
+        Ok(Ok(pdf)) => Arc::new(pdf),
+        Ok(Err(e)) => {
+            let _ = tx.send(Out::Failed(e, Some(bytes)));
+            shared.wake();
             return;
         }
         Err(_) => {
-            if lead {
-                let _ = tx.send(Out::Failed(OpenError::Invalid));
-                wake();
-            }
+            let _ = tx.send(Out::Failed(OpenError::Invalid, None));
+            shared.wake();
             return;
         }
     };
-    let pages = pdf.pages();
-    if lead {
-        let sizes = pages.iter().map(|p| p.render_dimensions()).collect();
-        let _ = tx.send(Out::Opened(sizes));
-        wake();
+
+    let sizes: Vec<(f32, f32)> = pdf.pages().iter().map(|p| p.render_dimensions()).collect();
+    let page_count = sizes.len();
+
+    // Seed speculative jobs before telling the UI, so worker threads start
+    // rendering page 0 immediately while the window finishes initializing.
+    if let Some(spec) = speculative {
+        if page_count > 0 {
+            let mut st = shared.state.lock().unwrap();
+            if !st.ui_submitted && st.jobs.is_empty() && !st.closed {
+                let target = spec.page.min(page_count - 1);
+                let max_w = sizes.iter().map(|s| s.0).fold(1.0f32, f32::max);
+                let avail_w = (spec.view_w - 2.0 * 18.0 - 16.0).max(50.0);
+                let pt_to_px = 96.0 / 72.0;
+                let zoom = (avail_w / (max_w * pt_to_px)).clamp(0.1, 6.0).min(1.25);
+                let ppt = zoom * pt_to_px;
+                let (pw, ph) = sizes[target];
+                let (w, h) = (pw * ppt * spec.ppp, ph * ppt * spec.ppp);
+                let s = (8192.0 / w.max(h).max(1.0)).min(1.0);
+                let want = quantize_page_width(w * s);
+                st.jobs.push(Job { page: target, kind: Kind::Page(want) });
+                if let Some(tpx) = spec.thumb_px {
+                    for p in target..(target + 3).min(page_count) {
+                        st.jobs.push(Job { page: p, kind: Kind::Thumb(tpx) });
+                    }
+                }
+            }
+        }
     }
 
+    if tx.send(Out::Opened { bytes, sizes }).is_err() {
+        return;
+    }
+    shared.wake();
+
+    // Extract links, outlines, notes, forms and signature flag directly from
+    // the already-parsed zero-parse Pdf (milliseconds, ~0 extra RAM).
+    {
+        let pdf_info = pdf.clone();
+        let tx_info = tx.clone();
+        let shared_info = shared.clone();
+        let _ = std::thread::Builder::new().name("pdf-info".into()).spawn(move || {
+            let (info, has_signatures) = catch_unwind(AssertUnwindSafe(|| info::extract_from_pdf(&pdf_info)))
+                .unwrap_or_else(|_| (DocInfo::default(), false));
+            if !shared_info.state.lock().unwrap().closed {
+                let _ = tx_info.send(Out::Info { info, has_signatures });
+                shared_info.wake();
+            }
+        });
+    }
+
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1))
+        .unwrap_or(2)
+        .clamp(2, 4);
+    // Avoid spawning idle threads for tiny 1-page PDFs.
+    let threads = max_threads.min(page_count.saturating_add(1).max(1));
+
+    for i in 1..threads {
+        let pdf = pdf.clone();
+        let shared = shared.clone();
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("render-{i}"))
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || worker_loop(pdf, shared, tx));
+    }
+
+    worker_loop(pdf, shared, tx);
+}
+
+fn worker_loop(pdf: Arc<Pdf>, shared: Arc<Shared>, tx: Sender<Out>) {
+    let pages = pdf.pages();
     let settings = interpreter_settings();
     let mut cache = RenderCache::new();
     let mut done = 0usize;
@@ -177,27 +325,38 @@ fn worker(
 
         let out = pages.get(job.page).and_then(|page| {
             let res = catch_unwind(AssertUnwindSafe(|| match job.kind {
-                Kind::Render(width) => {
-                    let (w, h, rgba) = render_page(page, &cache, &settings, width, 8192);
-                    Out::Image { page: job.page, width, w, h, rgba }
+                Kind::Page(width) => {
+                    let image = render_color_image(page, &cache, &settings, width, 8192, true);
+                    Out::PageImage { page: job.page, width, image }
+                }
+                Kind::Thumb(width) => {
+                    let image = render_color_image(page, &cache, &settings, width, 2048, false);
+                    Out::ThumbImage { page: job.page, width, image }
                 }
                 Kind::Text => Out::Text { page: job.page, text: page_text(page, &settings) },
             }));
             res.ok()
         });
 
-        // The glyph and object caches only grow, and a panic can leave them
-        // half-updated, so start fresh now and then.
+        // The glyph and object caches only grow (including decoded catalog images),
+        // and a panic can leave them half-updated, so start fresh regularly.
         done += 1;
-        if out.is_none() || done % 48 == 0 {
+        if out.is_none() || done % 12 == 0 {
             cache = RenderCache::new();
         }
 
         let out = out.unwrap_or_else(|| match job.kind {
             // A page that cannot be drawn shows as blank instead of retrying forever.
-            Kind::Render(width) => {
-                Out::Image { page: job.page, width, w: 1, h: 1, rgba: vec![255, 255, 255, 255] }
-            }
+            Kind::Page(width) => Out::PageImage {
+                page: job.page,
+                width,
+                image: ColorImage::from_rgba_premultiplied([1, 1], &[255, 255, 255, 255]),
+            },
+            Kind::Thumb(width) => Out::ThumbImage {
+                page: job.page,
+                width,
+                image: ColorImage::from_rgba_premultiplied([1, 1], &[255, 255, 255, 255]),
+            },
             Kind::Text => Out::Text { page: job.page, text: PageText::default() },
         });
 
@@ -211,18 +370,52 @@ fn worker(
         if tx.send(out).is_err() {
             return;
         }
-        wake();
+        shared.wake();
     }
 }
 
 /// Open a PDF and render one of its pages, for small one-off images.
-pub fn render_one(bytes: Arc<Vec<u8>>, password: &str, index: usize, width: u32, max_side: u32) -> Option<(usize, usize, Vec<u8>)> {
-    let pdf = open_pdf(bytes, password).ok()?;
+pub fn render_one(bytes: PdfBytes, password: &str, index: usize, width: u32, max_side: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let pdf = open_pdf(&bytes, password).ok()?;
     let pages = pdf.pages();
     let page = pages.get(index)?;
     let cache = RenderCache::new();
     let settings = interpreter_settings();
     catch_unwind(AssertUnwindSafe(|| render_page(page, &cache, &settings, width, max_side))).ok()
+}
+
+fn page_scale(page: &Page<'_>, width: u32, max_side: u32) -> f32 {
+    let (pw, ph) = page.render_dimensions();
+    let mut scale = width as f32 / pw.max(1.0);
+    let longest = (pw.max(ph) * scale).max(1.0);
+    if longest > max_side as f32 {
+        scale *= max_side as f32 / longest;
+    }
+    // Round up a hair so the bitmap is not one pixel short of the request.
+    scale * 1.0005
+}
+
+/// Render a page directly into an egui `ColorImage` on a worker thread so the
+/// UI thread does zero pixel copying.
+pub fn render_color_image<'a>(
+    page: &'a Page<'a>,
+    cache: &RenderCache<'a>,
+    settings: &InterpreterSettings,
+    width: u32,
+    max_side: u32,
+    hinting: bool,
+) -> ColorImage {
+    let scale = page_scale(page, width, max_side);
+    let rsettings = RenderSettings { hinting, ..Default::default() };
+    let pix = hayro::render(
+        page,
+        cache,
+        settings,
+        &rsettings,
+        &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
+    );
+    let (w, h) = (pix.width() as usize, pix.height() as usize);
+    ColorImage::from_rgba_premultiplied([w, h], pix.data_as_u8_slice())
 }
 
 /// Render a page `width` pixels wide (capped so neither side exceeds `max_side`).
@@ -234,14 +427,7 @@ pub fn render_page<'a>(
     width: u32,
     max_side: u32,
 ) -> (usize, usize, Vec<u8>) {
-    let (pw, ph) = page.render_dimensions();
-    let mut scale = width as f32 / pw.max(1.0);
-    let longest = (pw.max(ph) * scale).max(1.0);
-    if longest > max_side as f32 {
-        scale *= max_side as f32 / longest;
-    }
-    // Round up a hair so the bitmap is not one pixel short of the request.
-    let scale = scale * 1.0005;
+    let scale = page_scale(page, width, max_side);
     let pix = hayro::render(
         page,
         cache,

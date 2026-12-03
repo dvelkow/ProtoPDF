@@ -4,11 +4,12 @@
 //! light one (ivory and oat). Both use the same clay accent.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
-    Painter, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle,
-    Theme, Ui, Visuals, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    FontInsert, FontPriority, FontProvider, InsertFontFamily, Margin, Painter, Pos2, Rect,
+    Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Theme, Ui, Visuals,
+    pos2, vec2,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -118,20 +119,67 @@ pub fn palette(dark: bool) -> Palette {
     if dark { DARK } else { LIGHT }
 }
 
+/// Zero-startup-cost fallback font provider: does nothing at boot and only
+/// loads a system font on demand when an installed UI font lacks a glyph
+/// (for example CJK, Arabic or emoji in a file name or bookmark).
+struct LazySystemFallback {
+    tried: Mutex<Vec<&'static str>>,
+}
+
+impl FontProvider for LazySystemFallback {
+    fn font_for(&self, request: &egui::FallbackRequest<'_>) -> Option<FontInsert> {
+        let ch = request.cluster.chars().next()?;
+        const CANDIDATES: &[&str] = &[
+            "segoeui.ttf",
+            "seguisym.ttf",
+            "seguiemj.ttf",
+            "arial.ttf",
+            "msyh.ttc",
+            "YuGothR.ttc",
+            "malgun.ttf",
+            "DejaVuSans.ttf",
+            "NotoSans-Regular.ttf",
+            "NotoSansSymbols2-Regular.ttf",
+            "NotoColorEmoji.ttf",
+        ];
+        let mut tried = self.tried.lock().ok()?;
+        for &file in CANDIDATES {
+            if tried.contains(&file) {
+                continue;
+            }
+            tried.push(file);
+            let Some(bytes) = crate::fonts::find(&[file]) else { continue };
+            let has = ttf_parser::Face::parse(&bytes, 0)
+                .ok()
+                .and_then(|face| face.glyph_index(ch))
+                .is_some();
+            if has {
+                return Some(FontInsert {
+                    name: format!("sys-{file}"),
+                    data: FontData::from_owned(bytes),
+                    families: vec![
+                        InsertFontFamily { family: FontFamily::Proportional, priority: FontPriority::Lowest },
+                        InsertFontFamily { family: FontFamily::Name("medium".into()), priority: FontPriority::Lowest },
+                        InsertFontFamily { family: FontFamily::Monospace, priority: FontPriority::Lowest },
+                    ],
+                });
+            }
+        }
+        None
+    }
+}
+
 /// Fonts and both themes. Call once at start-up.
 pub fn install(ctx: &egui::Context, dark: bool) {
-    let mut f = FontDefinitions::default();
+    let mut f = FontDefinitions::empty();
     f.font_data.insert("onest".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Onest-Regular.ttf"))));
     f.font_data.insert("onest-medium".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Onest-Medium.ttf"))));
     f.font_data.insert("mono".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"))));
-    let prop = f.families.entry(FontFamily::Proportional).or_default();
-    prop.insert(0, "onest".into());
-    let fallbacks: Vec<String> = prop.iter().skip(1).cloned().collect();
-    f.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
-    let mut medium = vec!["onest-medium".to_string()];
-    medium.extend(fallbacks);
-    f.families.insert(FontFamily::Name("medium".into()), medium);
+    f.families.insert(FontFamily::Proportional, vec!["onest".into(), "mono".into()]);
+    f.families.insert(FontFamily::Monospace, vec!["mono".into(), "onest".into()]);
+    f.families.insert(FontFamily::Name("medium".into()), vec!["onest-medium".into(), "onest".into(), "mono".into()]);
     ctx.set_fonts(f);
+    ctx.add_font_provider(Arc::new(LazySystemFallback { tried: Mutex::new(Vec::new()) }));
 
     ctx.set_style_of(Theme::Dark, style(&DARK));
     ctx.set_style_of(Theme::Light, style(&LIGHT));
@@ -254,6 +302,10 @@ pub enum Icon {
     Sun,
     Moon,
     Diff,
+    Grid,
+    SingleCol,
+    TwoCol,
+    Trash,
 }
 
 pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -414,6 +466,26 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(12.0, 8.0), (12.0, 14.0)]);
             line(&[(9.0, 11.0), (15.0, 11.0)]);
             line(&[(9.0, 16.5), (15.0, 16.5)]);
+        }
+        Icon::Grid => {
+            rrect(3.5, 3.5, 10.5, 10.5, 1.8);
+            rrect(13.5, 3.5, 20.5, 10.5, 1.8);
+            rrect(3.5, 13.5, 10.5, 20.5, 1.8);
+            rrect(13.5, 13.5, 20.5, 20.5, 1.8);
+        }
+        Icon::SingleCol => {
+            rrect(6.0, 3.5, 18.0, 20.5, 2.0);
+        }
+        Icon::TwoCol => {
+            rrect(3.5, 4.5, 10.5, 19.5, 1.8);
+            rrect(13.5, 4.5, 20.5, 19.5, 1.8);
+        }
+        Icon::Trash => {
+            line(&[(4.5, 6.5), (19.5, 6.5)]);
+            line(&[(9.0, 6.5), (9.0, 4.0), (15.0, 4.0), (15.0, 6.5)]);
+            line(&[(6.5, 6.5), (7.5, 20.0), (16.5, 20.0), (17.5, 6.5)]);
+            line(&[(10.2, 10.5), (10.2, 16.5)]);
+            line(&[(13.8, 10.5), (13.8, 16.5)]);
         }
     }
 }

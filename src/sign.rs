@@ -101,10 +101,22 @@ struct RawSig {
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() {
+    let first = *needle.first()?;
+    let nlen = needle.len();
+    if from + nlen > hay.len() {
         return None;
     }
-    hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+    let mut i = from;
+    let end = hay.len() - nlen + 1;
+    while i < end {
+        let rel = hay[i..end].iter().position(|&b| b == first)?;
+        let pos = i + rel;
+        if &hay[pos..pos + nlen] == needle {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
 }
 
 fn rfind(hay: &[u8], needle: &[u8], before: usize) -> Option<usize> {
